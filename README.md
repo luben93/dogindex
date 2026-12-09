@@ -1,0 +1,134 @@
+# dog-index
+
+Find every dog in a large photo library, work out **which individual dog** each one is,
+rank the photos by quality, and fix the mistakes on a review page in your browser.
+
+It runs on your own computer. The photo folder is only ever read. Everything the tool
+produces (index, dog crops, your names) lives in one work folder next to the code.
+
+## What you get
+
+- A group per dog. Folder names such as `rex 9th birthday/` are used as a first hint; you
+  name the rest on the review page.
+- A review page: name, merge and split groups, mark photos that are not that dog, undo any
+  edit, and restore the grouping from before a re-learn.
+- Photos that look wrongly grouped are marked with the reason and sorted first: wrong coat
+  colour, two "same" dogs in one photo, looks more like another named dog, taken before
+  the dog was born.
+- A by-day view, filters for JPG / edited JPG / RAW, and the best photos first.
+
+## Requirements
+
+- Linux or macOS, [uv](https://docs.astral.sh/uv/). `uv` installs Python 3.12 and all
+  dependencies on first run; there is nothing else to install.
+- A GPU helps a lot (developed on a 6 GB NVIDIA card). It runs on CPU, slowly.
+- About 1.5 GB for the models, downloaded to `models/` on first run, plus roughly 20 MB of
+  work folder per 1,000 dogs found.
+- The photos as a folder this computer can read. See "Where the photos are" below.
+
+Reads JPG, PNG, HEIC, PSD and camera RAW files.
+
+## Getting started
+
+```bash
+cp config.example.env config.env     # then set PHOTOS_DIR to your photo folder
+./dog.sh scan                        # list the photos
+./dog.sh jpg                         # quick first pass: JPG/PNG/PSD only
+./dog.sh cluster                     # group the dogs
+./dog.sh page                        # review page, by default http://127.0.0.1:8766/
+```
+
+Then, when you have time, `./dog.sh all` analyses the remaining files (RAW files are
+slow: expect hours for a library of several hundred thousand photos). Every step can be
+stopped and started again; finished photos are never redone. Run `./dog.sh` for the list
+of steps.
+
+The review page has no login. Keep `PAGE_HOST` at `127.0.0.1`, or set it to a LAN address
+on a network you trust. Do not expose it to the internet.
+
+## Where the photos are
+
+`PHOTOS_DIR` is any folder this computer can read. The tool does not care how it got there:
+
+- **A local disk or USB drive.** Point `PHOTOS_DIR` at it. Nothing else to set up.
+- **A network share (SMB/NFS).** Mount it the way you normally do, read-only if you can,
+  and point `PHOTOS_DIR` at the mount point.
+- **Another machine over SSH.** Set `PHOTOS_REMOTE` (`host:/path`) and run `./dog.sh mount`,
+  which attaches it read-only with `sshfs`.
+
+Photos are remembered by their path relative to `PHOTOS_DIR`, so the same library can
+later be reached another way (a USB drive today, a share tomorrow) without re-indexing,
+as long as the folder structure inside is the same. Over a network, reading RAW files is
+the slow part; a wired connection makes a big difference.
+
+## Adapting it to your collection
+
+All of this is in your work folder (`WORK_DIR`, default `work/`), none of it in git:
+
+| File | What it does |
+|---|---|
+| `names.txt` | One dog name per line. A folder gets a name only when exactly one of these names appears in its path. Without the file, names are guessed from folder names. |
+| `hints.csv` | Written by `cluster`: `folder,dog_crops,dog`. Correct or clear the `dog` column by hand where a folder name misleads. |
+| `born.csv` | `name,first day[,last day]`, e.g. `Rex,2019-05-01`. Photos outside those dates are not given that name. |
+
+The names you give on the review page always win over folder hints, and a re-learn never
+takes a hand-given name away; it only marks it for you to check.
+
+Things you will probably want to change:
+
+- **Which folders to analyse first.** `RECENT_MATCH` and `SHOOTS_MATCH` in `config.env`
+  are regular expressions on the folder path, used by `./dog.sh new` and `./dog.sh shoots`.
+  `./dog.sh match '<regex>'` does the same for a one-off.
+- **"Edited" photos.** `edited_name()` in `dogweb.py` decides from the file name whether a
+  JPG was exported from an editor rather than straight from the camera. It knows common
+  camera naming (`DSC_1234`, `IMG_1234`, …); add your own camera's pattern there.
+- **How eagerly groups are split or joined.** `--coat-gap`, `--min-group`, `--assign-conf`
+  and the other `cluster` options: `uv run dogindex.py --help`.
+- **Other animals.** The detector keeps the COCO class "dog". The rest (embedding,
+  grouping, review page) does not care what the animal is.
+
+## How it works
+
+`dogindex.py` is a single script with one stage per step:
+
+| Stage | What happens |
+|---|---|
+| `scan` | Lists the photos into a SQLite index. |
+| `analyze` | YOLO11 finds the dogs; each dog crop gets a DINOv2 embedding and focus/framing measurements. |
+| `faces` | CLIP scores whether the face is visible and filters out crops that are not really a dog. |
+| `dates` | Reads the capture date and whether a JPG came from an editor. |
+| `cluster` | Learns from folder hints and hand names (LDA), groups the rest (HDBSCAN), then checks its own work: coat colour, same-photo rule, nearest named neighbours, birth dates. |
+| `serve` | The review page (`dogweb.py`). "Re-learn" on the page runs `cluster` again with your corrections. |
+
+`evalset.py` builds a test library with known answers from the DogFaceNet dataset, to
+measure the grouping when changing the algorithm.
+
+## Future plans: albums in Immich or Google Photos
+
+Today the result lives only in this tool. The plan is to push it out as albums, one per
+dog plus a "best of" per dog, so the grouping is useful where the photos are actually
+looked at, and stays up to date when new photos arrive.
+
+- **Immich.** A first, untested version exists on an `immich` branch (if it is published
+  alongside this one): album sync through the
+  Immich API, setup of the photo folder as an external library, and Immich's
+  machine-learning container running on this computer's GPU.
+- **Google Photos.** Not started. As far as we know its API is limited to albums and
+  photos that the app itself uploaded, which would mean uploading the chosen photos
+  rather than labelling the ones already there. To be checked before any work starts.
+
+## Privacy
+
+`.gitignore` keeps `config.env`, the work folders, models, logs and key files out of the
+repository. If you fork this, check `git status` before your first commit: your index
+contains folder names and thumbnails of your photos.
+
+## Third-party models
+
+Downloaded at first run, each under its own licence; check them before reusing this:
+Ultralytics YOLO11 (AGPL-3.0), DINOv2 (Apache-2.0), OpenAI CLIP (MIT).
+
+## Licence
+
+AGPL-3.0-or-later, see [LICENSE](LICENSE). The dog detector this tool is built on
+(Ultralytics YOLO) is AGPL-3.0, so this code carries the same licence.

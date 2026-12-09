@@ -1,0 +1,22 @@
+# your own setup: hosts, paths, names
+config.env
+resume.sh
+# photos, index, crops, hints, names, logs
+work*/
+mnt/
+sample/
+datasets/
+# downloaded model weights
+models/
+*.pt
+*.onnx
+*.safetensors
+# secrets
+*.key
+.env
+# leftovers
+__pycache__/
+*.log
+*.err
+*.db
+*.db-*

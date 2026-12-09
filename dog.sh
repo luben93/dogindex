@@ -1,0 +1,53 @@
+#!/usr/bin/env bash
+# Run the dog index. Every step is resumable; nothing is redone. Settings: config.env
+#   ./dog.sh mount     attach PHOTOS_REMOTE read-only over sshfs (only if the photos are on another machine)
+#   ./dog.sh page      start the review page
+#   ./dog.sh scan      list the photos
+#   ./dog.sh jpg       quick first pass: only JPG, PNG and PSD files (edited ones first), then faces + dates
+#   ./dog.sh all       analyse everything that is left (hours for a big library), then score faces
+#   ./dog.sh match RE  analyse only folders whose path matches the regex RE
+#   ./dog.sh new       analyse the folders matching RECENT_MATCH
+#   ./dog.sh shoots    analyse the folders matching SHOOTS_MATCH
+#   ./dog.sh named     analyse folders whose name contains a dog name from WORK_DIR/names.txt
+#   ./dog.sh dates     read the capture date of every dog photo, for the per-day view
+#   ./dog.sh cluster   group the dogs (same as "Re-learn" on the page)
+#   ./dog.sh nightly   pick up new photos end to end: list, analyse, dates, regroup
+set -euo pipefail
+cd "$(dirname "$0")"
+[ -f config.env ] || { echo "no config.env: cp config.example.env config.env and fill it in" >&2; exit 1; }
+set -a; . ./config.env; set +a
+: "${PHOTOS_DIR:?set PHOTOS_DIR in config.env}" "${WORK_DIR:=work}" "${PAGE_HOST:=127.0.0.1}" "${PAGE_PORT:=8766}"
+
+index() { uv run --python 3.12 dogindex.py "$@" --folder "$PHOTOS_DIR" --work "$WORK_DIR"; }
+# batch work runs at low priority so the review page always gets a CPU first
+run() { nice -n 15 uv run --python 3.12 dogindex.py "$@" --folder "$PHOTOS_DIR" --work "$WORK_DIR"; }
+analyze() { run analyze "$@" --batch "${BATCH:-16}" --io-threads "${IO_THREADS:-12}"; }
+need() { [ -n "${!1:-}" ] || { echo "set $1 in config.env" >&2; exit 1; }; }
+
+case "${1:-}" in
+  mount)
+    need PHOTOS_REMOTE
+    mkdir -p "$PHOTOS_DIR"
+    mountpoint -q "$PHOTOS_DIR" || sshfs -o ro,reconnect,ServerAliveInterval=15,ServerAliveCountMax=3,kernel_cache,max_conns=12 \
+      "$PHOTOS_REMOTE" "$PHOTOS_DIR"
+    ls "$PHOTOS_DIR" >/dev/null && echo "mounted" ;;
+  page)  index serve --host "$PAGE_HOST" --port "$PAGE_PORT" ${SMB_BASE:+--smb-base "$SMB_BASE"} ;;
+  scan)  run scan ;;
+  jpg)   run scan
+         analyze --name-match '\.(jpe?g|png|psd)$' && run faces && run dates --io-threads "${IO_THREADS:-12}" ;;
+  all)   analyze && run faces ;;
+  match) [ -n "${2:-}" ] || { echo "usage: ./dog.sh match REGEX" >&2; exit 1; }
+         analyze --match "$2" && run faces ;;
+  new)    need RECENT_MATCH; analyze --match "$RECENT_MATCH" && run faces ;;
+  shoots) need SHOOTS_MATCH; analyze --match "$SHOOTS_MATCH" && run faces ;;
+  named)
+    names=$(grep -v '^[[:space:]]*$' "$WORK_DIR/names.txt" | paste -sd'|')
+    analyze --match "(^|.*[^a-zA-Zà-ÿ])(?i:$names)([^a-zA-Zà-ÿ]|\$)" && run faces ;;
+  dates)   run dates --io-threads "${IO_THREADS:-12}" ;;
+  cluster) run cluster ;;
+  nightly)
+    [ -z "${PHOTOS_REMOTE:-}" ] || "$0" mount
+    run scan && analyze && run faces && run dates --io-threads "${IO_THREADS:-12}" \
+      && run cluster ;;
+  *) sed -n '2,14p' "$0" ;;
+esac
