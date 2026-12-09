@@ -60,8 +60,10 @@ h3{font-size:14px;margin:18px 0 8px;color:#c9d3df;border-top:1px solid #2d3644;p
 <datalist id=names></datalist><img id=zoom>
 <script>
 const $=s=>document.querySelector(s), esc=s=>String(s).replace(/[&<>"]/g,c=>({'&':'&amp;','<':'&lt;','>':'&gt;','"':'&quot;'}[c]));
-let cur='', crops=[], sel=new Set(), last=-1;
-const api=(p,body)=>fetch(p,body?{method:'POST',headers:{'Content-Type':'application/json'},body:JSON.stringify(body)}:{}).then(async r=>{if(!r.ok)throw new Error(await r.text());return r.json()});
+let cur='', crops=[], sel=new Set(), last=-1, tile=null, more=null;
+const api=(p,body)=>{if(body&&p!='/api/recluster')say('Saving…');
+  return fetch(p,body?{method:'POST',headers:{'Content-Type':'application/json'},body:JSON.stringify(body)}:{}).then(async r=>{if(!r.ok)throw new Error(await r.text());return r.json()})
+    .catch(e=>{if(body)say('NOT saved: '+(e instanceof TypeError?'the page server did not answer':e.message)+'. Your selection is kept - press the button again.');throw e})};
 const say=t=>{$('#msg').textContent=t};
 // The path of a photo the way this computer wants it: smb:// links do nothing on Windows
 // and on a Mac only mount the share, without showing the photo.
@@ -106,12 +108,16 @@ async function render(){
   if(onlyCheck)crops=crops.filter(c=>c.suspect);
   const byDay=localStorage.dogByDay=='1';
   if(byDay)crops.sort((x,y)=>(x.day+x.ts+x.name<y.day+y.ts+y.name?-1:1));
-  const tile=(c,i)=>`<div class=c data-i=${i} onclick="pick(event,${i})" onmouseenter="zoomOn(this,${i})" onmouseleave="zoomOff()"><img loading=lazy src="${c.crop}"><div><a href="${esc(c.link)}" target=_blank onclick="event.stopPropagation()">view</a>${c.smb?`<a href="${esc(c.smb)}" title="${esc(c.name)} - click copies what you paste to find this photo on the NAS" onclick="event.stopPropagation();event.preventDefault();copyFile(${esc(JSON.stringify(c.smb))})" style="margin-right:8px">file</a><a href="/orig?id=${encodeURIComponent(c.asset)}" title="Download the original file (${esc(c.name)})" onclick="event.stopPropagation()" style="margin-right:8px">download</a>`:''}<b>${c.score.toFixed(2)}</b>${c.taken?' · '+esc(c.taken):''}${c.edited?' · <span class=e title="An edited or exported JPG: a photo somebody already picked">edited</span>':''}${c.manual?' · <span class=m>named by you</span>':''}${c.suspect?` · <span class=w>${esc(c.why||'check')}</span>`:''}</div></div>`;
-  let body='';
+  tile=(c,i)=>!c?'':`<div class="c${sel.has(i)?' sel':''}" data-i=${i} onclick="pick(event,${i})" onmouseenter="zoomOn(this,${i})" onmouseleave="zoomOff()"><img loading=lazy src="${c.crop}"><div><a href="${esc(c.link)}" target=_blank onclick="event.stopPropagation()">view</a>${c.smb?`<a href="${esc(c.smb)}" title="${esc(c.name)} - click copies what you paste to find this photo on the NAS" onclick="event.stopPropagation();event.preventDefault();copyFile(${esc(JSON.stringify(c.smb))})" style="margin-right:8px">file</a><a href="/orig?id=${encodeURIComponent(c.asset)}" title="Download the original file (${esc(c.name)})" onclick="event.stopPropagation()" style="margin-right:8px">download</a>`:''}<b>${c.score.toFixed(2)}</b>${c.taken?' · '+esc(c.taken):''}${c.edited?' · <span class=e title="An edited or exported JPG: a photo somebody already picked">edited</span>':''}${c.manual?' · <span class=m>named by you</span>':''}${c.suspect?` · <span class=w>${esc(c.why||'check')}</span>`:''}</div></div>`;
+  // A big group is drawn a screenful at a time, more as you scroll: drawing 60,000 photos at once froze the page.
+  const STEP=400;let at=0,body='';
   if(byDay){const days=[];crops.forEach((c,i)=>{if(!days.length||days[days.length-1].day!=c.day)days.push({day:c.day,from:i,n:0});days[days.length-1].n++});
-    body=days.map(d=>`<h3>${esc(d.day)} <span>· ${d.n} photos</span> <button class=s onclick="pickDay(${d.from},${d.n})">select all of this day</button></h3><div class="g d">`+crops.slice(d.from,d.from+d.n).map((c,k)=>tile(c,d.from+k)).join('')+'</div>').join('')}
-  else body='<div class=g>'+crops.map(tile).join('')+'</div>';
-  $('#main').innerHTML=`<h1>${esc(cur)}</h1><p class=sub>${kind=='all'?crops.length:`${crops.length} of ${total}`} photos${kind=='jpg'?' (JPG only)':kind=='raw'?' (RAW only)':kind=='edited'?' (edited JPG only)':''}, ${byDay?'one row per day (photos without a date yet are listed by folder)':'best first'}. Hover a photo to see the whole picture. Click photos to select them (shift-click for a range), then move them to split the group.</p>
+    const block=d=>`<h3>${esc(d.day)} <span>· ${d.n} photos</span> <button class=s onclick="pickDay(${d.from},${d.n})">select all of this day</button></h3><div class="g d">`+crops.slice(d.from,d.from+d.n).map((c,k)=>tile(c,d.from+k)).join('')+'</div>';
+    const next=()=>{let h='',n=0;while(at<days.length&&n<STEP){h+=block(days[at]);n+=days[at].n;at++}return h};
+    body='<div id=grid>'+next()+'</div>';more=()=>{$('#grid').insertAdjacentHTML('beforeend',next());if(at>=days.length)more=null}}
+  else{const next=()=>{const h=crops.slice(at,at+STEP).map((c,k)=>tile(c,at+k)).join('');at+=STEP;return h};
+    body='<div class=g id=grid>'+next()+'</div>';more=()=>{$('#grid').insertAdjacentHTML('beforeend',next());if(at>=crops.length)more=null}}
+  $('#main').innerHTML=`<h1>${esc(cur)}</h1><p class=sub><span id=cnt>${crops.length}</span>${kind=='all'?'':` of ${total}`} photos${kind=='jpg'?' (JPG only)':kind=='raw'?' (RAW only)':kind=='edited'?' (edited JPG only)':''}, ${byDay?'one row per day (photos without a date yet are listed by folder)':'best first'}. Hover a photo to see the whole picture. Click photos to select them (shift-click for a range), then move them to split the group.</p>
   ${crops.length<total?`<div class=row style="background:#3a2f12;border:1px solid #e8b04a;border-radius:6px;padding:8px 12px"><b class=w>Filter on:</b> showing ${crops.length} of ${total} photos (${[kind=='jpg'?'JPG only':kind=='raw'?'RAW only':kind=='edited'?'edited JPG only':'',onlyCheck?'only the ones to check':''].filter(Boolean).join(', ')}). <button class=p onclick="localStorage.dogKind='all';localStorage.dogOnlyCheck='0';render()">Show all ${total} photos</button></div>`:''}
   <div class=row><input id=newname list=names placeholder="new name for the whole group" value="${cur.startsWith('Unknown dog')||cur=='Unsorted'||cur=='Not a clean photo'?'':esc(cur)}">
   <button class=p onclick="renameGroup()">Rename / merge whole group</button><span class=sub style="margin:0">Typing an existing name merges this group into it.</span>
@@ -120,35 +126,46 @@ async function render(){
   <option value=all ${kind=='all'?'selected':''}>All files</option><option value=edited ${kind=='edited'?'selected':''}>Edited JPG only</option><option value=jpg ${kind=='jpg'?'selected':''}>JPG only</option><option value=raw ${kind=='raw'?'selected':''}>RAW (NEF) only</option></select>
   ${nCheck?`<button onclick="localStorage.dogOnlyCheck=${onlyCheck?"'0'":"'1'"};render()" title="Photos the tool thinks may be another dog, with the reason under each. Select the wrong ones and move them; select the right ones and press Correct, keep.">${onlyCheck?'Show all photos':`Show only the ${nCheck} to check`}</button>`:''}
   <button onclick="localStorage.dogByDay=${byDay?"'0'":"'1'"};render()">${byDay?'Show best first':'Show one row per day'}</button></div>`+body;
+  fillMore();
 }
-function pickDay(from,n){let all=true;for(let k=from;k<from+n;k++)if(!sel.has(k))all=false;
-  for(let k=from;k<from+n;k++){all?sel.delete(k):sel.add(k);document.querySelector(`[data-i="${k}"]`).classList.toggle('sel',!all)}
+function fillMore(){let n=0;while(more&&n++<200&&innerHeight+scrollY>document.documentElement.scrollHeight-2500)more()}
+addEventListener('scroll',fillMore,{passive:true});addEventListener('resize',fillMore);
+// After a change only the photos concerned are touched on the page; the group is not fetched and drawn again.
+async function head(){try{const groups=await api('/api/groups');$('#names').innerHTML=groups.filter(g=>g.named).map(g=>`<option value="${esc(g.label)}">`).join('');
+  const h=await api('/api/history');const b=$('#undo');b.hidden=!h.what;b.textContent='Undo: '+(h.what||'')}catch(e){}}
+function dropSel(){for(const i of sel){document.querySelector(`[data-i="${i}"]`)?.remove();crops[i]=null}
+  const c=$('#cnt');if(c)c.textContent=crops.filter(Boolean).length;clearSel(false);fillMore();head()}
+function pickDay(from,n){let all=true;for(let k=from;k<from+n;k++)if(crops[k]&&!sel.has(k))all=false;
+  for(let k=from;k<from+n;k++){if(!crops[k])continue;all?sel.delete(k):sel.add(k);document.querySelector(`[data-i="${k}"]`)?.classList.toggle('sel',!all)}
   last=from;$('#bar').hidden=!sel.size;$('#nsel').textContent=sel.size}
 function pick(e,i){
   const range=e.shiftKey&&last>=0?[Math.min(i,last),Math.max(i,last)]:[i,i];
   const on=!sel.has(i)||e.shiftKey;
-  for(let k=range[0];k<=range[1];k++){on?sel.add(k):sel.delete(k);document.querySelector(`[data-i="${k}"]`).classList.toggle('sel',on)}
+  for(let k=range[0];k<=range[1];k++){if(!crops[k])continue;on?sel.add(k):sel.delete(k);document.querySelector(`[data-i="${k}"]`)?.classList.toggle('sel',on)}
   last=i;$('#bar').hidden=!sel.size;$('#nsel').textContent=sel.size;
   const c=crops[i],a=$('#selpath');a.textContent=c.smb?nativePath(c.smb):c.name;a.removeAttribute('href')}
 function clearSel(dom=true){sel.clear();last=-1;$('#bar').hidden=true;if(dom)document.querySelectorAll('.sel').forEach(e=>e.classList.remove('sel'))}
-const picked=()=>[...sel].map(i=>[crops[i].asset,crops[i].idx]);
+const picked=()=>[...sel].filter(i=>crops[i]).map(i=>[crops[i].asset,crops[i].idx]);
 async function moveSel(hide){
   const label=$('#dest').value.trim();if(!hide&&!label)return say('Type a dog name first');
   const r=await api('/api/assign',hide?{crops:picked(),hide:true}:{crops:picked(),label});
-  say(hide?`${r.changed} hidden`:`${r.changed} moved to ${label}`);$('#dest').value='';render()}
-async function keepSel(){const r=await api('/api/assign',{crops:picked(),confirm:true});say(`${r.changed} confirmed as correct`);render()}
-async function resetSel(){const r=await api('/api/reset',{crops:picked()});say(`${r.changed} back to automatic (applies at next re-learn)`);render()}
+  say(hide?`${r.changed} hidden`:`${r.changed} moved to ${label}`);$('#dest').value='';dropSel()}
+async function keepSel(){const r=await api('/api/assign',{crops:picked(),confirm:true});say(`${r.changed} confirmed as correct`);
+  if(localStorage.dogOnlyCheck=='1')return dropSel();
+  for(const i of sel){const c=crops[i],el=document.querySelector(`[data-i="${i}"]`);if(!c)continue;c.suspect=false;c.manual=true;if(el)el.outerHTML=tile(c,i)}
+  clearSel();head()}
+async function resetSel(){const r=await api('/api/reset',{crops:picked()});say(`${r.changed} back to automatic (applies at next re-learn)`);dropSel()}
 async function mergeInto(group,label,expect){try{const r=await api('/api/assign',{group,label,expect});say(`${r.changed} photos merged into ${label}`)}catch(e){say('The groups changed since this page loaded - reloaded, nothing was merged. Please check and click again.')}render()}
 async function resetGroup(){
-  if(!confirm(`Forget the hand-given name for all ${crops.length} photos in "${cur}"? Re-learn then sorts them into automatic groups again. Photos you want to keep under this name: move them to another name first (e.g. "${cur} ok").`))return;
-  const r=await api('/api/reset',{crops:crops.map(c=>[c.asset,c.idx])});say(`${r.changed} photos back to automatic - press Re-learn to regroup them`);render()}
+  if(!confirm(`Forget the hand-given name for all ${crops.filter(Boolean).length} photos in "${cur}"? Re-learn then sorts them into automatic groups again. Photos you want to keep under this name: move them to another name first (e.g. "${cur} ok").`))return;
+  const r=await api('/api/reset',{crops:crops.filter(Boolean).map(c=>[c.asset,c.idx])});say(`${r.changed} photos back to automatic - press Re-learn to regroup them`);render()}
 async function restoreRelearn(){if(!confirm('Put all groups back as they were before the latest re-learn?'))return;
   const r=await api('/api/restore',{});say(`Groups are back as they were at ${r.restored}`);if(cur.startsWith('Unknown dog'))go('');else render()}
 async function undoLast(){const r=await api('/api/undo',{});say(`Undone: ${r.undone}`);render()}
 async function notDog(group,label,expect){try{await api('/api/notdog',{group,label,expect});say(`OK: ${group} is not ${label}`)}catch(e){say('The groups changed since this page loaded - reloaded. Please check and click again.')}render()}
 async function renameGroup(){
   const label=$('#newname').value.trim();if(!label||label==cur)return say('Type a different name');
-  const r=await api('/api/assign',{crops:crops.map(c=>[c.asset,c.idx]),label});say(`${r.changed} photos now ${label}`);go(label)}
+  const r=await api('/api/assign',{crops:crops.filter(Boolean).map(c=>[c.asset,c.idx]),label});say(`${r.changed} photos now ${label}`);go(label)}
 $('#relearn').onclick=async()=>{say('Re-learning…');try{const r=await api('/api/recluster',{});say(r.summary)}catch(e){say('Failed: '+e.message)}
   // "Unknown dog N" numbers are reassigned by a regroup: do not stay on a page whose number now means another dog
   if(cur.startsWith('Unknown dog'))go('');else render()};
