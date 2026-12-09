@@ -22,6 +22,7 @@ Stages (each is resumable and can be re-run):
   cluster  group dog crops into individual dogs and compute scores
   report   write an HTML gallery + CSV, best photos first per dog
   serve    review page: browse, rename, merge and split the dog groups
+  xmp      optional: write the dog names as keywords into .xmp files next to the photos
 """
 from __future__ import annotations
 
@@ -1388,6 +1389,199 @@ def cmd_ref(args):
             print(f"    {k:4d}  {f}")
 
 
+def xmp_packet(names: list[str], root: str) -> bytes:
+    """A sidecar holding nothing but the dog names, in the three keyword fields that
+    Lightroom, darktable, digiKam and Immich read."""
+    from xml.sax.saxutils import escape
+
+    li = lambda items: "".join(f"<rdf:li>{escape(x)}</rdf:li>" for x in items)
+    return (
+        '<?xpacket begin="\ufeff" id="W5M0MpCehiHzreSzNTczkc9d"?>\n'
+        '<x:xmpmeta xmlns:x="adobe:ns:meta/" x:xmptk="dog-index">\n'
+        ' <rdf:RDF xmlns:rdf="http://www.w3.org/1999/02/22-rdf-syntax-ns#">\n'
+        '  <rdf:Description rdf:about=""\n'
+        '    xmlns:dc="http://purl.org/dc/elements/1.1/"\n'
+        '    xmlns:lr="http://ns.adobe.com/lightroom/1.0/"\n'
+        '    xmlns:digiKam="http://www.digikam.org/ns/1.0/">\n'
+        f'   <dc:subject><rdf:Bag>{li(names)}</rdf:Bag></dc:subject>\n'
+        f'   <lr:hierarchicalSubject><rdf:Bag>{li(f"{root}|{n}" for n in names)}</rdf:Bag></lr:hierarchicalSubject>\n'
+        f'   <digiKam:TagsList><rdf:Seq>{li(f"{root}/{n}" for n in names)}</rdf:Seq></digiKam:TagsList>\n'
+        '  </rdf:Description>\n'
+        ' </rdf:RDF>\n'
+        '</x:xmpmeta>\n'
+        '<?xpacket end="w"?>\n').encode()
+
+
+def cmd_xmp(args):
+    """Write the dog names as keywords into .xmp sidecar files next to the photos, so
+    other photo programs can find a dog by name. This is the only stage that writes into
+    the photo folder, and only with --apply; without it the plan is shown and nothing is
+    written. It creates a sidecar only where none exists, and later changes or removes
+    only files that are still exactly what it wrote. A sidecar made or edited by another
+    program is never touched."""
+    import hashlib
+
+    if not args.folder:
+        sys.exit("xmp: pass --folder: the folder that holds the photos")
+    top = Path(args.folder).expanduser()
+    tag_root = re.sub(r"[|/]", " ", args.xmp_root).strip() or "Dogs"
+    con = db_open(args.work)
+    con.execute("CREATE TABLE IF NOT EXISTS xmp_written("
+                "path TEXT PRIMARY KEY, sha TEXT, size INTEGER, mtime INTEGER, names TEXT, pending TEXT)")
+    if "pending" not in [r[1] for r in con.execute("PRAGMA table_info(xmp_written)")]:
+        con.execute("ALTER TABLE xmp_written ADD COLUMN pending TEXT")
+    # only names a person would stand behind: no unnamed groups, nothing marked "check"
+    rows = con.execute(
+        "SELECT DISTINCT d.label, a.ref FROM dogs d JOIN assets a ON a.id=d.asset_id"
+        " WHERE a.source='folder' AND d.label IS NOT NULL AND coalesce(d.suspect, 0)=0"
+        " AND d.label NOT IN (?, ?, 'Unsorted') AND d.label NOT LIKE 'Unknown dog %'"
+        " AND d.label NOT LIKE '%(other dog?)' AND d.label NOT LIKE '~%'", (HIDDEN, JUNK)).fetchall()
+
+    listings: dict[str, dict[str, str]] = {}
+
+    def listing(folder: str) -> dict[str, str]:  # lower-case name -> name, one look per folder
+        if folder not in listings:
+            try:
+                listings[folder] = {e.lower(): e for e in os.listdir(top / folder)}
+            except OSError:
+                listings[folder] = {}
+        return listings[folder]
+
+    # One sidecar can stand for several files (DSC_1.NEF + DSC_1.JPG share DSC_1.xmp),
+    # so the plan is made per sidecar, with every dog seen in any of those files.
+    want: dict[str, set[str]] = defaultdict(set)
+    for r in rows:
+        name = re.sub(r"[|/]", " ", r["label"]).strip()
+        folder, file = os.path.split(r["ref"])
+        stem = os.path.splitext(file)[0]
+        if not name or file.lower() not in listing(folder):   # photo moved or deleted since
+            continue
+        if args.xmp_naming == "stem":
+            want[os.path.join(folder, stem + ".xmp")].add(name)
+        else:  # photo.ext.xmp, also for the RAW twin of a JPG that the index skipped
+            twins = [n for low, n in listing(folder).items()
+                     if os.path.splitext(n)[0] == stem and os.path.splitext(low)[1] in IMG_EXT | RAW_EXT | {".psd"}]
+            for n in twins or [file]:
+                want[os.path.join(folder, n + ".xmp")].add(name)
+
+    mine = {r["path"]: r for r in con.execute("SELECT * FROM xmp_written")}
+
+    def still_mine(path: str) -> str:
+        """'yes' while the file on disk is byte for byte what this tool wrote; 'half' if
+        it is what an interrupted run was about to record; '' if it is anything else."""
+        rec, p = mine.get(path), top / path
+        if not rec:
+            return ""
+        try:
+            st = p.stat()
+            if st.st_size == rec["size"] and st.st_mtime_ns == rec["mtime"]:
+                return "yes"
+            sha = hashlib.sha256(p.read_bytes()).hexdigest()
+        except OSError:
+            return ""
+        return "yes" if sha == rec["sha"] else "half" if sha == rec["pending"] else ""
+
+    create, update, same, foreign, edited = [], [], 0, 0, 0
+    for path in sorted(want):
+        folder, file = os.path.split(path)
+        names = sorted(want[path])
+        on_disk = listing(folder).get(file.lower())
+        if on_disk is None:
+            create.append((path, names))
+        elif on_disk != file or path not in mine:
+            foreign += 1
+        elif not (state := still_mine(path)):
+            edited += 1
+        elif (state == "yes" and mine[path]["mtime"]
+              and mine[path]["sha"] == hashlib.sha256(xmp_packet(names, tag_root)).hexdigest()):
+            same += 1
+        else:
+            update.append((path, names))
+    remove, forget = [], []
+    for path in sorted(set(mine) - set(want)):
+        folder, file = os.path.split(path)
+        if listing(folder).get(file.lower()) != file:
+            forget.append(path)       # already gone
+        elif still_mine(path):
+            remove.append(path)
+        else:
+            edited += 1
+            forget.append(path)       # someone else's file now: leave it, stop tracking it
+
+    dogs = Counter(n for _, names in create + update for n in names)
+    print(f"xmp: {len(create)} sidecars to create, {len(update)} to update, {len(remove)} to remove; "
+          f"{same} already right")
+    if foreign or edited:
+        print(f"xmp: left alone: {foreign} photos that already have a sidecar from another program, "
+              f"{edited} sidecars that another program changed after this tool wrote them")
+    for n, k in dogs.most_common(12):
+        print(f"    {k:6d}  {n}")
+    if not args.apply:
+        print("xmp: nothing was written. This was only the plan.")
+        return
+    if create or update or remove:
+        probe = top / os.path.dirname((create + update + [(p, None) for p in remove])[0][0]) / ".dog-index-write-test"
+        try:
+            probe.write_bytes(b"")
+            probe.unlink()
+        except OSError as e:
+            sys.exit(f"xmp: the photo folder cannot be written to ({e.strerror}). Nothing was written. "
+                     "If it is mounted read-only, mount it writable first.")
+    done = failed = 0
+    todo = create + update
+    for at in range(0, len(todo), 200):
+        batch = [(path, names, xmp_packet(names, tag_root)) for path, names in todo[at:at + 200]]
+        # Note what is about to be written before writing it, so that a run that is
+        # stopped halfway still recognises its own files next time.
+        for path, names, data in batch:
+            sha = hashlib.sha256(data).hexdigest()
+            if path in mine:
+                con.execute("UPDATE xmp_written SET pending=? WHERE path=?", (sha, path))
+            else:
+                con.execute("INSERT INTO xmp_written(path, sha, size, names) VALUES(?,?,?,?)",
+                            (path, sha, len(data), "\n".join(names)))
+        con.commit()
+        for path, names, data in batch:
+            p = top / path
+            tmp = p.with_name(p.name + ".dog-index-tmp")
+            try:
+                if path not in mine and p.exists():   # appeared since the plan was made: not ours
+                    con.execute("DELETE FROM xmp_written WHERE path=?", (path,))
+                    continue
+                tmp.write_bytes(data)
+                os.replace(tmp, p)
+                st = p.stat()
+            except OSError as e:
+                failed += 1
+                print(f"xmp: could not write {path}: {e.strerror}", flush=True)
+                continue
+            con.execute("UPDATE xmp_written SET sha=?, size=?, mtime=?, names=?, pending=NULL WHERE path=?",
+                        (hashlib.sha256(data).hexdigest(), st.st_size, st.st_mtime_ns, "\n".join(names), path))
+            done += 1
+        con.commit()
+        if len(todo) > 200:
+            print(f"  {min(at + 200, len(todo))}/{len(todo)} written", flush=True)
+    for folder, names in listings.items():   # half-written files left by a stopped run
+        for n in names.values():
+            if n.endswith(".xmp.dog-index-tmp"):
+                try:
+                    (top / folder / n).unlink()
+                except OSError:
+                    pass
+    gone = 0
+    for path in remove:
+        try:
+            (top / path).unlink()
+            gone += 1
+            forget.append(path)
+        except OSError as e:
+            failed += 1
+            print(f"xmp: could not remove {path}: {e.strerror}", flush=True)
+    con.executemany("DELETE FROM xmp_written WHERE path=?", [(p,) for p in forget])
+    con.commit()
+    print(f"xmp: {done} sidecars written, {gone} removed" + (f", {failed} failed" if failed else ""))
+
+
 def cmd_serve(args):
     import dogweb
 
@@ -1420,11 +1614,17 @@ def cmd_serve(args):
 
 def main():
     p = argparse.ArgumentParser(description=__doc__, formatter_class=argparse.RawDescriptionHelpFormatter)
-    p.add_argument("stage", choices=["scan", "analyze", "faces", "dates", "cluster", "report", "serve", "ref", "all"])
+    p.add_argument("stage", choices=["scan", "analyze", "faces", "dates", "cluster", "report", "serve", "ref", "xmp", "all"])
     p.add_argument("photos", nargs="*", help="ref: reference photos of one dog")
     p.add_argument("--name", help="ref: the dog these photos show")
     p.add_argument("--work", type=Path, default=HERE / "work", help="index + crops + report")
-    p.add_argument("--folder", help="the folder that holds the photos (only ever read)")
+    p.add_argument("--folder", help="the folder that holds the photos (only read, except by the xmp stage with --apply)")
+    p.add_argument("--apply", action="store_true",
+                   help="xmp: really write the sidecar files (default: only show the plan)")
+    p.add_argument("--xmp-root", default="Dogs", help="xmp: keyword the dog names are filed under")
+    p.add_argument("--xmp-naming", choices=["stem", "ext"], default="stem",
+                   help="xmp: 'stem' writes photo.xmp (Lightroom; Immich reads it too); "
+                        "'ext' writes photo.jpg.xmp (darktable, digiKam, Immich)")
     p.add_argument("--name-match", help="analyze only files whose path matches this regex, "
                    "e.g. '\\.(jpe?g|png|psd)$'")
     p.add_argument("--match", help="scan only folders whose path matches this regex, e.g. '(^|/)202\\d'")

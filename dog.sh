@@ -11,7 +11,9 @@
 #   ./dog.sh named     analyse folders whose name contains a dog name from WORK_DIR/names.txt
 #   ./dog.sh dates     read the capture date of every dog photo, for the per-day view
 #   ./dog.sh cluster   group the dogs (same as "Re-learn" on the page)
-#   ./dog.sh nightly   pick up new photos end to end: list, analyse, dates, regroup
+#   ./dog.sh xmp       dog names as keywords in .xmp files next to the photos, for other photo
+#                      programs. Shows the plan; writes only when WRITE_XMP=on in config.env
+#   ./dog.sh nightly   pick up new photos end to end: list, analyse, dates, regroup (+ xmp if on)
 set -euo pipefail
 cd "$(dirname "$0")"
 [ -f config.env ] || { echo "no config.env: cp config.example.env config.env and fill it in" >&2; exit 1; }
@@ -22,6 +24,12 @@ index() { uv run --python 3.12 dogindex.py "$@" --folder "$PHOTOS_DIR" --work "$
 # batch work runs at low priority so the review page always gets a CPU first
 run() { nice -n 15 uv run --python 3.12 dogindex.py "$@" --folder "$PHOTOS_DIR" --work "$WORK_DIR"; }
 analyze() { run analyze "$@" --batch "${BATCH:-16}" --io-threads "${IO_THREADS:-12}"; }
+xmp() {
+  local apply=()
+  [ "${WRITE_XMP:-off}" = on ] && apply=(--apply)
+  run xmp --xmp-root "${XMP_ROOT:-Dogs}" --xmp-naming "${XMP_NAMING:-stem}" ${apply[@]+"${apply[@]}"}
+  [ "${WRITE_XMP:-off}" = on ] || echo "To write these files, set WRITE_XMP=on in config.env and run ./dog.sh xmp again."
+}
 need() { [ -n "${!1:-}" ] || { echo "set $1 in config.env" >&2; exit 1; }; }
 
 case "${1:-}" in
@@ -45,9 +53,10 @@ case "${1:-}" in
     analyze --match "(^|.*[^a-zA-Zà-ÿ])(?i:$names)([^a-zA-Zà-ÿ]|\$)" && run faces ;;
   dates)   run dates --io-threads "${IO_THREADS:-12}" ;;
   cluster) run cluster ;;
+  xmp)     xmp ;;
   nightly)
     [ -z "${PHOTOS_REMOTE:-}" ] || "$0" mount
     run scan && analyze && run faces && run dates --io-threads "${IO_THREADS:-12}" \
-      && run cluster ;;
-  *) sed -n '2,14p' "$0" ;;
+      && run cluster && { [ "${WRITE_XMP:-off}" != on ] || xmp; } ;;
+  *) sed -n '2,16p' "$0" ;;
 esac

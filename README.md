@@ -3,8 +3,13 @@
 Find every dog in a large photo library, work out **which individual dog** each one is,
 rank the photos by quality, and fix the mistakes on a review page in your browser.
 
-It runs on your own computer. The photo folder is only ever read. Everything the tool
-produces (index, dog crops, your names) lives in one work folder next to the code.
+It runs on your own computer. The photo folder is only read; everything the tool
+produces (index, dog crops, your names) lives in one work folder next to the code. The
+one exception is switched off until you turn it on: writing the dog names as keywords
+next to the photos, for other photo programs.
+
+Not comfortable in a terminal? Open this folder in an AI coding assistant and ask it to
+set the tool up for your photos. [AGENTS.md](AGENTS.md) tells it how.
 
 ## What you get
 
@@ -98,10 +103,52 @@ Things you will probably want to change:
 | `faces` | CLIP scores whether the face is visible and filters out crops that are not really a dog. |
 | `dates` | Reads the capture date and whether a JPG came from an editor. |
 | `cluster` | Learns from folder hints and hand names (LDA), groups the rest (HDBSCAN), then checks its own work: coat colour, same-photo rule, nearest named neighbours, birth dates. |
+| `xmp` | Optional, off by default: dog names as keywords in `.xmp` files next to the photos. |
 | `serve` | The review page (`dogweb.py`). "Re-learn" on the page runs `cluster` again with your corrections. |
 
 `evalset.py` builds a test library with known answers from the DogFaceNet dataset, to
 measure the grouping when changing the algorithm.
+
+## Dog names in other photo programs (off by default)
+
+`./dog.sh xmp` writes a small `.xmp` file next to each photo of a named dog, holding the
+name as a keyword (`Dogs > Rex`). Lightroom Classic, darktable, digiKam and Immich read
+such files, so you can then search for a dog by name there.
+
+It is the only part of this tool that writes into your photo folder, so it starts
+switched off:
+
+1. Run `./dog.sh xmp`. With the switch off it only reports what it would write.
+2. If that looks right, set `WRITE_XMP=on` in `config.env`.
+3. Run `./dog.sh xmp` again. Repeat it whenever you have named or corrected dogs;
+   `./dog.sh nightly` does it for you while the switch is on.
+
+To stop, set `WRITE_XMP=off`. Files already written stay where they are.
+
+What it will and will not do:
+
+- It only adds new `.xmp` files. Your photos are never changed.
+- A photo that already has an `.xmp` file from another program is skipped, so edits
+  saved there by Lightroom or darktable are safe. This also means those photos do not
+  get the dog keyword.
+- It later updates or removes only files that are still exactly as it wrote them. Once
+  another program has saved into one, the tool leaves it alone for good.
+- Every photo that carries a dog's name is written: named by you, named after its
+  folder, or recognised by the tool as a dog it already knows. Unnamed groups and photos
+  marked "check" are not. Go through the "to check" photos on the page first.
+- The photo folder must be writable. `./dog.sh mount` attaches it read-only, so mount it
+  yourself if you want this.
+
+Limits and cautions:
+
+- Lightroom Classic reads `.xmp` files for RAW photos only, not for JPG or PSD, and
+  normally only when a photo is imported.
+- For photos already in a Lightroom catalogue, Lightroom has a command to re-read
+  metadata from the file. It replaces what the catalogue holds for that photo with what
+  is in the file, which can discard keywords, ratings or edits that exist only in the
+  catalogue. Find out what it does in your version, and try it on a copy first.
+- darktable and digiKam expect `photo.jpg.xmp` naming: set `XMP_NAMING=ext`.
+- Tested here on the files themselves, not yet inside each of those programs.
 
 ## Future plans: albums in Immich or Google Photos
 
