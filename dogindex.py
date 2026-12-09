@@ -1067,17 +1067,58 @@ def cmd_cluster(args):
                 elif votes.get(nm, 0) == 0:
                     suspect[i], why[i] = True, why[i] or f"unlike the other {nm} photos"
                     asked += 1
-    # the same dog twice in one photo: at least one of them is somebody else
-    seen2 = defaultdict(list)
+    # The same dog twice in one photo: at least one of them is somebody else. Unless the
+    # two boxes are nearly the same patch of the photo: the detector often draws a
+    # second box around a dog's head, or one box around two dogs standing together.
+    # Boxes like that are one sighting, not two dogs.
+    def same_patch(i, j, least=0.75):
+        a, b = rows[i], rows[j]
+        w = min(a["x2"], b["x2"]) - max(a["x1"], b["x1"])
+        h = min(a["y2"], b["y2"]) - max(a["y1"], b["y1"])
+        small = min((a["x2"] - a["x1"]) * (a["y2"] - a["y1"]), (b["x2"] - b["x1"]) * (b["y2"] - b["y1"]))
+        return w > 0 and h > 0 and w * h >= least * small
+
+    in_photo = defaultdict(list)
     for i in range(n):
-        if named_(label[i]):
-            seen2[(rows[i]["asset_id"], label[i])].append(i)
-    for (_, nm), idxs in seen2.items():
-        if len(idxs) >= 2:
-            for i in idxs:
-                if not confirmed[i]:
-                    suspect[i], why[i] = True, why[i] or f"{len(idxs)} x {nm} in one photo"
-                    asked += 1
+        in_photo[rows[i]["asset_id"]].append(i)
+    nested = 0
+    for idxs_all in in_photo.values():
+        if len(idxs_all) < 2:
+            continue
+        seen2 = defaultdict(list)
+        for i in idxs_all:
+            if named_(label[i]):
+                seen2[label[i]].append(i)
+        for nm, idxs in seen2.items():
+            if len(idxs) < 2:
+                continue
+            group = {i: i for i in idxs}          # boxes on the same patch count once
+
+            def top_(i):
+                while group[i] != i:
+                    i = group[i]
+                return i
+            for x, i in enumerate(idxs):
+                for j in idxs[x + 1:]:
+                    if same_patch(i, j):
+                        group[top_(i)] = top_(j)
+            apart = len({top_(i) for i in idxs})
+            nested += len(idxs) - apart
+            if apart >= 2:
+                for i in idxs:
+                    if not confirmed[i]:
+                        suspect[i], why[i] = True, why[i] or f"{apart} x {nm} in one photo"
+                        asked += 1
+        # "looks like Rex" is no surprise when Rex's own box lies inside this one:
+        # the box holds both dogs, and the name on it is not thereby wrong
+        for i in idxs_all:
+            if suspect[i] and why[i].startswith("looks like "):
+                other = why[i][len("looks like "):]
+                if any(j != i and label[j] == other and same_patch(i, j) for j in idxs_all):
+                    suspect[i], why[i] = False, ""
+                    nested += 1
+    if nested:
+        print(f"cluster: {nested} overlapping boxes of one photo treated as one sighting, not as two dogs")
     suspect &= ~confirmed
     print(f"cluster: {int(suspect.sum())} photos marked to check"
           + (": " + ", ".join(f"{k} {w}" for w, k in Counter(
