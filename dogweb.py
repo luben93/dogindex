@@ -37,7 +37,7 @@ button:hover{background:#39445a}button.p{background:#2f6fd0;border-color:#2f6fd0
 .w{color:#e8b04a}.m{color:#7fc98a}.e{color:#12141a;background:#6fc3ff;border-radius:3px;padding:0 4px;font-weight:600}.c a{color:#8ab4ff;text-decoration:none;float:right}
 button.s{padding:1px 8px;font-size:12px;margin-left:4px}
 h3{font-size:14px;margin:18px 0 8px;color:#c9d3df;border-top:1px solid #2d3644;padding-top:10px}h3 span{color:#9aa8b8;font-weight:400}
-.g.k{grid-template-columns:repeat(6,1fr)}.g.k .c img{height:calc((100vh - 350px)/2);min-height:120px}.c.out{opacity:.25}
+.g.k{grid-template-columns:repeat(6,1fr)}.g.k .c img{height:calc((100vh - 350px)/2);min-height:120px}.c.out{opacity:.25}.g.k3 .c img{height:calc((100vh - 390px)/3);min-height:100px}
 .g.d{grid-template-columns:repeat(auto-fill,minmax(130px,1fr))}.g.d .c img{height:140px}
 #bar{position:fixed;left:0;right:0;bottom:0;background:#1d2128;border-top:1px solid #3a4352;padding:12px 24px;display:flex;gap:8px;align-items:center;flex-wrap:wrap}
 #bar[hidden]{display:none}#msg{color:#9aa8b8}
@@ -137,16 +137,17 @@ let dec=null,out=new Set();
 const skipList=()=>JSON.parse(sessionStorage.dogSkip||'[]');
 async function decide(groups){
   more=null;crops=[];out=new Set();
-  const names=groups.filter(g=>g.named).sort((a,b)=>b.count-a.count).slice(0,16).map(g=>g.label);
   dec=await api('/api/decide?skip='+skipList().map(l=>l.replace('Unknown dog ','')).join('.'));
   if(!dec.label){$('#main').innerHTML=`<h1>Nothing left to decide</h1><p class=sub>Every unnamed group has been answered or skipped. Press <b>Re-learn from my edits</b>: the tool then uses your answers and forms new groups to ask about.</p>
     ${skipList().length?`<div class=row><button onclick="sessionStorage.removeItem('dogSkip');render()">Show the ${skipList().length} I answered or skipped again</button></div>`:''}`;return}
   crops=dec.crops;
+  // the dogs this group looks most like come first; the rest are the dogs with most photos
+  const likely=dec.likely||[],names=groups.filter(g=>g.named&&!likely.includes(g.label)).sort((a,b)=>b.count-a.count).slice(0,Math.max(0,16-likely.length)).map(g=>g.label);
   const nb=n=>`<button onclick="answer(${esc(JSON.stringify(n))})">${esc(n)}</button>`;
   $('#main').innerHTML=`<h1>Which dog is this?</h1>
-  <p class=sub>${crops.length} photos from a group of ${dec.count} that the tool believes is one dog${dec.like?` - its guess: <b>${esc(dec.like)}</b>`:''}. Click a photo to leave it out if it is another dog. Your answer names only the photos you see here. ${dec.left} more groups after this one.</p>
-  <div class="g k">${crops.map((c,i)=>`<div class=c data-i=${i} onclick="leaveOut(${i})" onmouseenter="zoomOn(this,${i})" onmouseleave="zoomOff()"><img src="${c.crop}"><div>${c.taken?esc(c.taken):esc(c.name)}</div></div>`).join('')}</div>
-  <div class=row style="margin-top:14px">${dec.like?`<button class=p onclick="answer(${esc(JSON.stringify(dec.like))})">${esc(dec.like)}</button>`:''}${names.filter(n=>n!=dec.like).map(nb).join('')}</div>
+  <p class=sub>${crops.length} photos from a group of ${dec.count} that the tool believes is one dog${likely.length?` - most like <b>${esc(likely[0])}</b>`:''}${dec.rows>2?' (a very even group, so more photos are shown)':''}. Click a photo to leave it out if it is another dog. Your answer names only the photos you see here. ${dec.left} more groups after this one.</p>
+  <div class="g k${dec.rows>2?' k3':''}">${crops.map((c,i)=>`<div class=c data-i=${i} onclick="leaveOut(${i})" onmouseenter="zoomOn(this,${i})" onmouseleave="zoomOff()"><img src="${c.crop}"><div>${c.taken?esc(c.taken):esc(c.name)}</div></div>`).join('')}</div>
+  <div class=row style="margin-top:14px">${likely.length?'<span class=sub style="margin:0">Looks most like:</span>':''}${likely.map((n,k)=>`<button ${k?'':'class=p'} onclick="answer(${esc(JSON.stringify(n))})">${esc(n)}</button>`).join('')}${likely.length&&names.length?'<span class=sub style="margin:0 0 0 10px">Others:</span>':''}${names.map(nb).join('')}</div>
   <div class=row><input id=decname list=names placeholder="another or a new dog name" onkeydown="if(event.key=='Enter')answer(this.value)"><button onclick="answer($('#decname').value)">Use this name</button>
   <button onclick="skipIt()" title="Leave these as they are and show the next group">Skip</button>
   <button onclick="answer(null)" title="These are not dogs, or not usable photos: take the photos shown out of the index">Not a dog / hide</button>
@@ -269,6 +270,31 @@ def serve(args, db_open, recluster, hidden: str, render=None):
         except ValueError:
             return host in names
 
+    import time as _time
+
+    import numpy as np
+    known = {"at": 0.0, "names": [], "centres": None}
+    known_lock = threading.Lock()
+
+    def known_dogs(con):
+        """The average look of each named dog, from its 200 best photos. Rebuilt every two
+        minutes, so that a name given a moment ago is offered as an answer too."""
+        with known_lock:
+            if _time.time() - known["at"] > 120:
+                by: dict[str, list] = {}
+                for label, emb in con.execute(
+                        "SELECT label, emb FROM (SELECT label, emb, row_number() OVER"
+                        " (PARTITION BY label ORDER BY score DESC) rn FROM dogs WHERE score IS NOT NULL"
+                        " AND label NOT LIKE 'Unknown dog %' AND label NOT LIKE '%(other dog?)'"
+                        " AND label NOT IN (?, ?, ?)) WHERE rn <= 200", (hidden, *special)):
+                    by.setdefault(label, []).append(np.frombuffer(emb, np.float32))
+                names = [n for n in by if len(by[n]) >= 5]
+                C = np.stack([np.mean(by[n], 0) for n in names]) if names else None
+                if C is not None:
+                    C /= np.linalg.norm(C, axis=1, keepdims=True) + 1e-9
+                known.update(at=_time.time(), names=names, centres=C)
+            return known["names"], known["centres"]
+
     class H(BaseHTTPRequestHandler):
         def log_message(self, format, *args):
             pass
@@ -368,8 +394,6 @@ def serve(args, db_open, recluster, hidden: str, render=None):
                     # the next unnamed group to ask about: one screen of its photos, spread
                     # over the whole group so that a mixed group shows itself
                     skip = {"Unknown dog " + k for k in q.get("skip", [""])[0].split(".") if k}
-                    like = {r["label"]: r["name"] for r in con.execute(
-                        "SELECT label, name FROM suggest WHERE share > 0")}
                     todo = [r for r in con.execute(
                         "SELECT label, count(*) AS n FROM dogs WHERE label LIKE 'Unknown dog %'"
                         " AND score IS NOT NULL GROUP BY label ORDER BY n DESC") if r["label"] not in skip]
@@ -380,10 +404,21 @@ def serve(args, db_open, recluster, hidden: str, render=None):
                         "SELECT d.asset_id, d.idx, a.source, a.taken_at FROM dogs d JOIN assets a"
                         " ON a.id=d.asset_id WHERE d.label=? AND d.score IS NOT NULL"
                         " ORDER BY d.score DESC", (g["label"],)).fetchall()
-                    shown = 12
+                    # which named dogs this group looks most like, and how even the group is
+                    names, centres = known_dogs(con)
+                    E = np.stack([np.frombuffer(r[0], np.float32) for r in con.execute(
+                        "SELECT emb FROM dogs WHERE label=? AND score IS NOT NULL ORDER BY score DESC"
+                        " LIMIT 200", (g["label"],))])
+                    centre = E.mean(0)
+                    centre /= np.linalg.norm(centre) + 1e-9
+                    even = float((E @ centre).mean())
+                    likely = [names[k] for k in np.argsort(-(centres @ centre))[:4]] if names else []
+                    # a very even group is almost certainly one dog: show a third row of it
+                    lines = 3 if even >= 0.88 and len(rows) >= 18 else 2
+                    shown = 6 * lines
                     pick = rows if len(rows) <= shown else [rows[k * (len(rows) - 1) // (shown - 1)] for k in range(shown)]
                     return self.send(200, dict(
-                        label=g["label"], count=g["n"], left=len(todo) - 1, like=like.get(g["label"], ""),
+                        label=g["label"], count=g["n"], left=len(todo) - 1, likely=likely, rows=lines,
                         crops=[dict(asset=r["asset_id"], idx=r["idx"], taken=(r["taken_at"] or "")[:10],
                                     name=r["asset_id"].rsplit("/", 1)[-1], link=link(r),
                                     crop=crop_url(r["asset_id"], r["idx"])) for r in pick]))
