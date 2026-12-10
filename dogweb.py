@@ -51,8 +51,9 @@ h3{font-size:14px;margin:18px 0 8px;color:#c9d3df;border-top:1px solid #2d3644;p
 </style>
 <header><a onclick="go('')">Dog index</a><span id=stat></span>
 <span id=msg style="flex:0 1 auto"></span>
-<button class=p onclick="location.hash='decide'" title="One screen of photos at a time: say which dog it is, or skip">Decide</button>
-<button class=p onclick="location.hash='select'" title="Choose photos: look-alike frames are folded into stacks, star the ones to keep and download them">Select</button>
+<span id=modes style="flex:0 0 auto;display:flex;gap:4px"><button data-m=dogs onclick="location.hash=''" title="All dogs: browse, name, merge and tidy the groups">Dogs</button>
+<button data-m=decide onclick="location.hash='decide'" title="One screen of photos at a time: say which dog it is, or skip">Decide</button>
+<button data-m=select onclick="location.hash='select'" title="Choose photos: look-alike frames are folded into stacks, star the ones to keep and download them">Select</button></span>
 <button id=restore hidden onclick="restoreRelearn()"></button>
 <button id=undo hidden onclick="undoLast()"></button>
 <button id=relearn title="Regroup the photos you have not named yourself, learning from your edits">Re-learn from my edits</button></header>
@@ -106,6 +107,8 @@ setInterval(()=>{if($('#zoom').style.display=='block'&&!document.querySelector('
 async function render(){
   cur=location.hash.startsWith('#g=')?decodeURIComponent(location.hash.slice(3)):'';
   clearSel(false);zoomOff();closeStack();
+  const mode=location.hash.startsWith('#select')?'select':location.hash=='#decide'?'decide':'dogs';
+  document.querySelectorAll('#modes button').forEach(b=>b.classList.toggle('p',b.dataset.m==mode));
   if(location.hash.startsWith('#select'))return selectView();
   $('#starbar').hidden=true;
   const groups=await api('/api/groups');
