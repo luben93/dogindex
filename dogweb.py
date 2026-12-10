@@ -37,12 +37,14 @@ button:hover{background:#39445a}button.p{background:#2f6fd0;border-color:#2f6fd0
 .w{color:#e8b04a}.m{color:#7fc98a}.e{color:#12141a;background:#6fc3ff;border-radius:3px;padding:0 4px;font-weight:600}.c a{color:#8ab4ff;text-decoration:none;float:right}
 button.s{padding:1px 8px;font-size:12px;margin-left:4px}
 h3{font-size:14px;margin:18px 0 8px;color:#c9d3df;border-top:1px solid #2d3644;padding-top:10px}h3 span{color:#9aa8b8;font-weight:400}
+.g.k{grid-template-columns:repeat(6,1fr)}.g.k .c img{height:calc((100vh - 350px)/2);min-height:120px}.c.out{opacity:.25}
 .g.d{grid-template-columns:repeat(auto-fill,minmax(130px,1fr))}.g.d .c img{height:140px}
 #bar{position:fixed;left:0;right:0;bottom:0;background:#1d2128;border-top:1px solid #3a4352;padding:12px 24px;display:flex;gap:8px;align-items:center;flex-wrap:wrap}
 #bar[hidden]{display:none}#msg{color:#9aa8b8}
 </style>
 <header><a onclick="go('')">Dog index</a><span id=stat></span>
 <span id=msg style="flex:0 1 auto"></span>
+<button class=p onclick="location.hash='decide'" title="One screen of photos at a time: say which dog it is, or skip">Decide</button>
 <button id=restore hidden onclick="restoreRelearn()"></button>
 <button id=undo hidden onclick="undoLast()"></button>
 <button id=relearn title="Regroup the photos you have not named yourself, learning from your edits">Re-learn from my edits</button></header>
@@ -96,6 +98,7 @@ async function render(){
   api('/api/history').then(h=>{const r=$('#restore');r.hidden=!h.snap;if(h.snap){r.textContent='Back to before re-learn ('+h.snap.at.slice(5,16)+')';r.title='Puts every group back as it was before the latest re-learn. Before it: '+h.snap.note+'. The five latest re-learns can be taken back, newest first. Names you gave since then are kept and applied at the next re-learn.'}
     const b=$('#undo');b.hidden=!h.what;b.textContent='Undo: '+(h.what||'');b.title='Your last change, made '+(h.at||'')+'. Click to put it back exactly as it was. Up to 50 changes can be undone, newest first.'});
   $('#stat').textContent=`${groups.filter(g=>g.named||g.label.startsWith('Unknown dog')).length} dogs · ${groups.reduce((a,g)=>a+g.count,0)} photos`;
+  if(location.hash=='#decide')return decide(groups);
   if(!cur){
     const k=localStorage.dogKind||'all';
     $('#stat').innerHTML=esc($('#stat').textContent)+(k!='all'?` · <span class=w>file filter on inside groups: ${k=='jpg'?'JPG only':k=='raw'?'RAW only':'edited JPG only'}</span> <button class=s onclick="localStorage.dogKind='all';render()">turn off</button>`:'');
@@ -128,6 +131,36 @@ async function render(){
   <button onclick="localStorage.dogByDay=${byDay?"'0'":"'1'"};render()">${byDay?'Show best first':'Show one row per day'}</button></div>`+body;
   fillMore();
 }
+// ---- Decide: one screen of photos from one unnamed group, one answer, next screen.
+// The answer names only the photos on the screen: nothing unseen is ever named.
+let dec=null,out=new Set();
+const skipList=()=>JSON.parse(sessionStorage.dogSkip||'[]');
+async function decide(groups){
+  more=null;crops=[];out=new Set();
+  const names=groups.filter(g=>g.named).sort((a,b)=>b.count-a.count).slice(0,16).map(g=>g.label);
+  dec=await api('/api/decide?skip='+skipList().map(l=>l.replace('Unknown dog ','')).join('.'));
+  if(!dec.label){$('#main').innerHTML=`<h1>Nothing left to decide</h1><p class=sub>Every unnamed group has been answered or skipped. Press <b>Re-learn from my edits</b>: the tool then uses your answers and forms new groups to ask about.</p>
+    ${skipList().length?`<div class=row><button onclick="sessionStorage.removeItem('dogSkip');render()">Show the ${skipList().length} I answered or skipped again</button></div>`:''}`;return}
+  crops=dec.crops;
+  const nb=n=>`<button onclick="answer(${esc(JSON.stringify(n))})">${esc(n)}</button>`;
+  $('#main').innerHTML=`<h1>Which dog is this?</h1>
+  <p class=sub>${crops.length} photos from a group of ${dec.count} that the tool believes is one dog${dec.like?` - its guess: <b>${esc(dec.like)}</b>`:''}. Click a photo to leave it out if it is another dog. Your answer names only the photos you see here. ${dec.left} more groups after this one.</p>
+  <div class="g k">${crops.map((c,i)=>`<div class=c data-i=${i} onclick="leaveOut(${i})" onmouseenter="zoomOn(this,${i})" onmouseleave="zoomOff()"><img src="${c.crop}"><div>${c.taken?esc(c.taken):esc(c.name)}</div></div>`).join('')}</div>
+  <div class=row style="margin-top:14px">${dec.like?`<button class=p onclick="answer(${esc(JSON.stringify(dec.like))})">${esc(dec.like)}</button>`:''}${names.filter(n=>n!=dec.like).map(nb).join('')}</div>
+  <div class=row><input id=decname list=names placeholder="another or a new dog name" onkeydown="if(event.key=='Enter')answer(this.value)"><button onclick="answer($('#decname').value)">Use this name</button>
+  <button onclick="skipIt()" title="Leave these as they are and show the next group">Skip</button>
+  <button onclick="answer(null)" title="These are not dogs, or not usable photos: take the photos shown out of the index">Not a dog / hide</button>
+  <a href="#g=${encodeURIComponent(dec.label)}" style="color:#8ab4ff">open the whole group</a></div>`;
+}
+function leaveOut(i){out.has(i)?out.delete(i):out.add(i);document.querySelector(`[data-i="${i}"]`)?.classList.toggle('out',out.has(i))}
+function skipIt(){sessionStorage.dogSkip=JSON.stringify([...skipList(),dec.label]);say('Skipped');render()}
+async function answer(label){
+  const keep=crops.map((c,i)=>out.has(i)?null:[c.asset,c.idx]).filter(Boolean);
+  if(label!==null){label=String(label).trim();if(!label)return say('Type a dog name first')}
+  if(!keep.length)return skipIt();
+  const r=await api('/api/assign',label===null?{crops:keep,hide:true}:{crops:keep,label});
+  sessionStorage.dogSkip=JSON.stringify([...skipList(),dec.label]);
+  say(label===null?`${r.changed} hidden`:`${r.changed} photos named ${label}`);render()}
 function fillMore(){let n=0;while(more&&n++<200&&innerHeight+scrollY>document.documentElement.scrollHeight-2500)more()}
 addEventListener('scroll',fillMore,{passive:true});addEventListener('resize',fillMore);
 // After a change only the photos concerned are touched on the page; the group is not fetched and drawn again.
@@ -166,7 +199,7 @@ async function notDog(group,label,expect){try{await api('/api/notdog',{group,lab
 async function renameGroup(){
   const label=$('#newname').value.trim();if(!label||label==cur)return say('Type a different name');
   const r=await api('/api/assign',{crops:crops.filter(Boolean).map(c=>[c.asset,c.idx]),label});say(`${r.changed} photos now ${label}`);go(label)}
-$('#relearn').onclick=async()=>{say('Re-learning…');try{const r=await api('/api/recluster',{});say(r.summary)}catch(e){say('Failed: '+e.message)}
+$('#relearn').onclick=async()=>{say('Re-learning…');try{const r=await api('/api/recluster',{});say(r.summary);sessionStorage.removeItem('dogSkip')}catch(e){say('Failed: '+e.message)}
   // "Unknown dog N" numbers are reassigned by a regroup: do not stay on a page whose number now means another dog
   if(cur.startsWith('Unknown dog'))go('');else render()};
 render();
@@ -331,6 +364,29 @@ def serve(args, db_open, recluster, hidden: str, render=None):
                     snap = con.execute("SELECT at, note FROM snapshots ORDER BY id DESC LIMIT 1").fetchone()
                     return self.send(200, {**(dict(h) if h else {}),
                                            "snap": dict(snap) if snap else None})
+                if u.path == "/api/decide":
+                    # the next unnamed group to ask about: one screen of its photos, spread
+                    # over the whole group so that a mixed group shows itself
+                    skip = {"Unknown dog " + k for k in q.get("skip", [""])[0].split(".") if k}
+                    like = {r["label"]: r["name"] for r in con.execute(
+                        "SELECT label, name FROM suggest WHERE share > 0")}
+                    todo = [r for r in con.execute(
+                        "SELECT label, count(*) AS n FROM dogs WHERE label LIKE 'Unknown dog %'"
+                        " AND score IS NOT NULL GROUP BY label ORDER BY n DESC") if r["label"] not in skip]
+                    if not todo:
+                        return self.send(200, {"label": "", "crops": []})
+                    g = todo[0]
+                    rows = con.execute(
+                        "SELECT d.asset_id, d.idx, a.source, a.taken_at FROM dogs d JOIN assets a"
+                        " ON a.id=d.asset_id WHERE d.label=? AND d.score IS NOT NULL"
+                        " ORDER BY d.score DESC", (g["label"],)).fetchall()
+                    shown = 12
+                    pick = rows if len(rows) <= shown else [rows[k * (len(rows) - 1) // (shown - 1)] for k in range(shown)]
+                    return self.send(200, dict(
+                        label=g["label"], count=g["n"], left=len(todo) - 1, like=like.get(g["label"], ""),
+                        crops=[dict(asset=r["asset_id"], idx=r["idx"], taken=(r["taken_at"] or "")[:10],
+                                    name=r["asset_id"].rsplit("/", 1)[-1], link=link(r),
+                                    crop=crop_url(r["asset_id"], r["idx"])) for r in pick]))
                 if u.path == "/api/version":
                     return self.send(200, {"v": version[0]})
                 if u.path == "/api/group":
