@@ -36,6 +36,8 @@ CREATE TABLE IF NOT EXISTS star_batch_items(batch INTEGER, asset_id TEXT, PRIMAR
 
 def prepare_db(con):
     con.executescript(SCHEMA)
+    if "is_edit" not in [r[1] for r in con.execute("PRAGMA table_info(photo)")]:
+        con.execute("ALTER TABLE photo ADD COLUMN is_edit INTEGER DEFAULT 0")
     if "downloaded" not in [r[1] for r in con.execute("PRAGMA table_info(star_batches)")]:
         con.execute("ALTER TABLE star_batches ADD COLUMN downloaded INTEGER DEFAULT 0")
     con.commit()
@@ -215,10 +217,11 @@ def cmd_stack(args, db_open, edited_name, raw_ext=frozenset()):
             pos[i] = k
     con.execute("DELETE FROM photo")
     con.executemany(
-        "INSERT INTO photo(asset_id, shoot, day, stack_id, pos, same_as, edited_any, n_dogs, pre)"
-        " VALUES(?,?,?,?,?,?,?,?,?)",
+        "INSERT INTO photo(asset_id, shoot, day, stack_id, pos, same_as, edited_any, n_dogs, pre, is_edit)"
+        " VALUES(?,?,?,?,?,?,?,?,?,?)",
         [(ids[i], folder[lead[i]] + "\x1f" + day[lead[i]], day[lead[i]], int(stack_of[i]), int(pos[i]),
-          None if lead[i] == i else ids[lead[i]], int(edited_any[lead[i]]), int(n_dogs[i]), float(pre[i]))
+          None if lead[i] == i else ids[lead[i]], int(edited_any[lead[i]]), int(n_dogs[i]), float(pre[i]),
+          int(edited[i]))
          for i in range(n)])
     # a star always sits on the frame itself, also when the file it was given to has
     # since been recognised as a copy of another
@@ -448,7 +451,7 @@ def fit(con):
 
     cols = ", ".join("q." + f for f in FEATURES)
     rows = con.execute(
-        f"SELECT p.asset_id, p.stack_id, p.shoot, p.pos, p.pre, q.head_ok, {cols} FROM photo p"
+        f"SELECT p.asset_id, p.stack_id, p.shoot, p.pos, p.pre, p.is_edit, q.head_ok, {cols} FROM photo p"
         " JOIN photo_quality q ON q.asset_id=p.asset_id WHERE p.same_as IS NULL AND q.head_ok >= 0").fetchall()
     if len(rows) < 50:
         print("quality: too few frames measured to score yet")
@@ -472,6 +475,9 @@ def fit(con):
         "SELECT asset_id FROM stars UNION SELECT asset_id FROM star_batch_items"
         " UNION SELECT DISTINCT same_as FROM photo WHERE same_as IS NOT NULL AND edited_any=1")}
     y = np.array([r["asset_id"] in chosen for r in rows])
+    # A frame that is itself an edited file teaches the wrong thing ("looks retouched"),
+    # whether it was chosen or not: only frames as the camera made them are learned from.
+    camera = np.array([not r["is_edit"] for r in rows])
     stack = np.array([r["stack_id"] for r in rows])
     order = np.argsort(stack, kind="stable")
     groups = np.split(order, np.flatnonzero(np.diff(stack[order])) + 1)
@@ -489,20 +495,25 @@ def fit(con):
     # learn only where there was a real choice: a stack with a chosen frame and others
     use = np.zeros(len(rows), bool)
     for g in groups:
-        if 0 < y[g].sum() < len(g):
-            use[g] = True
-    was = -np.array([r["pos"] for r in rows], np.float32)
+        c = g[camera[g]]
+        if len(c) and 0 < y[c].sum() < len(c):
+            use[c] = True
+    # the order stacks had before this step existed (never the order this step wrote)
+    was = np.array([r["pre"] for r in rows], np.float32)
 
     def first(score, k=1):
         hit = tot = 0
         for g in groups:
-            if use[g[0]]:
+            c = g[use[g]]
+            if len(c):
                 tot += 1
-                hit += bool(y[g[np.argsort(-score[g])[:k]]].any())
+                hit += bool(y[c[np.argsort(-score[c])[:k]]].any())
         return 100 * hit / max(1, tot)
-    n_choice = int(sum(1 for g in groups if use[g[0]]))
+    n_choice = int(sum(1 for g in groups if use[g].any()))
     if n_choice < 100:
-        print(f"quality: only {n_choice} stacks show an earlier choice; too few to learn from, stacks keep their order")
+        print(f"quality: only {n_choice} stacks show which frame was chosen before (an edited copy next to its "
+              "original, or a star). At least 100 are needed to learn from, so stacks keep their order for now. "
+              "The measurements are kept and are used as soon as there are enough.")
         con.commit()
         return
     make = lambda: LogisticRegression(C=0.05, class_weight="balanced", max_iter=2000)
@@ -512,7 +523,7 @@ def fit(con):
     for f in range(5):
         if (use & (fold == f)).any() and y[use & (fold != f)].any():
             held[fold == f] = make().fit(Z[use & (fold != f)], y[use & (fold != f)]).decision_function(Z[fold == f])
-    chance = 100 * float(np.mean([y[g].mean() for g in groups if use[g[0]]]))
+    chance = 100 * float(np.mean([y[g[use[g]]].mean() for g in groups if use[g].any()]))
     print(f"quality: {n_choice} stacks show which frame was chosen before. That frame is ranked first by the new "
           f"score in {first(held):.0f}% (old ranking {first(was):.0f}%, chance {chance:.0f}%), "
           f"and among the first three in {first(held, 3):.0f}% (old {first(was, 3):.0f}%)")

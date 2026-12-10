@@ -130,9 +130,11 @@ The **Select** button on the page is for picking the photos worth keeping.
 
 5. Optional, and slow: `./dog.sh quality` opens the frames worth choosing between and
    measures what makes a photo of a dog good: is the face in focus and well lit, and
-   does the background stay out of the way. Stacks are then ordered by that, and "Best
-   first" uses it. It learns its weights from the photos you edited before and the ones
-   you star, and reports how often it would have put your earlier choice first. It reads
+   does the background stay out of the way. It learns what you prefer from the photos
+   you edited before and the ones you star, and reports how often it would have put
+   your earlier choice first. Only if that beats the old order are the stacks
+   re-ordered. It needs at least 100 stacks in which an earlier choice is visible;
+   until then it only collects measurements. A graphics card makes it practical. It reads
    the photos again (hours for a big library) and can be stopped and started. It
    downloads one more model (about 600 MB) the first time.
 
