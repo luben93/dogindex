@@ -734,28 +734,30 @@ class Select:
         by: dict = {}
         starred = {r[0] for r in con.execute("SELECT asset_id FROM stars")}
         for r in con.execute(
-                "SELECT d.label, p.stack_id, p.asset_id, p.pre, p.edited_any FROM dogs d JOIN photo p"
+                "SELECT d.label, d.idx, d.score, p.n_dogs, p.stack_id, p.asset_id, p.edited_any FROM dogs d JOIN photo p"
                 " ON p.asset_id=d.asset_id WHERE p.same_as IS NULL AND d.score IS NOT NULL"
                 " AND d.label NOT LIKE 'Unknown dog %' AND d.label NOT LIKE '%(other dog?)'"
                 " AND d.label NOT IN (?, 'Unsorted', 'Not a clean photo')", (self.hidden,)):
             g = by.get(r["label"])
             if g is None:
-                g = by[r["label"]] = dict(stacks=set(), ed=set(), photos=0, stars=0, best=-1.0, cover="")
+                g = by[r["label"]] = dict(stacks=set(), ed=set(), photos=0, stars=0, best=(-1, -1.0), cover="")
             g["stacks"].add(r["stack_id"])
             g["photos"] += 1
             g["stars"] += r["asset_id"] in starred
             if r["edited_any"]:
                 g["ed"].add(r["stack_id"])
-            if r["pre"] > g["best"]:
-                g["best"], g["cover"] = r["pre"], r["asset_id"]
-        crops = self.crops_for(con, [g["cover"] for g in by.values()])
+            # the picture of this very dog (a photo can hold two), from a photo where it is
+            # alone if there is one, and its best by the same measure the Overview uses
+            rank = (r["n_dogs"] == 1, r["score"] or 0.0)
+            if rank > g["best"]:
+                g["best"], g["cover"] = rank, self.crop_url(r["asset_id"], r["idx"])
         out = [dict(key=label, name=label, day="", stacks=len(g["stacks"]), photos=g["photos"],
-                    edited=len(g["ed"]), stars=g["stars"], crop=crops.get(g["cover"], ""))
+                    edited=len(g["ed"]), stars=g["stars"], crop=g["cover"])
                for label, g in by.items()]
         out.sort(key=lambda g: -g["stacks"])
         return out
 
-    def tiles(self, con, where: str, params: tuple):
+    def tiles(self, con, where: str, params: tuple, dog: str = ""):
         """One entry per stack: the frame to show, and what the stack holds."""
         starred = {r[0] for r in con.execute("SELECT asset_id FROM stars")}
         stacks: dict = {}
@@ -784,6 +786,10 @@ class Select:
                             q=max((r["quality"] for r in frames if r["quality"] is not None), default=None),
                             p=round(max(r["pre"] for r in frames), 2)))
         crops = self.crops_for(con, [t["a"] for t in out])
+        if dog:   # looking at one dog: show that dog, not whichever is biggest in the photo
+            for a, i in con.execute("SELECT asset_id, idx FROM dogs WHERE label=? AND score IS NOT NULL", (dog,)):
+                if a in crops:
+                    crops[a] = self.crop_url(a, i)
         for t in out:
             t["crop"] = crops.get(t["a"], "")
             t["r"] = self.shape(t["a"])
@@ -830,7 +836,7 @@ class Select:
             if one("dog"):
                 return 200, dict(title=one("dog"), tiles=self.tiles(
                     con, "p.stack_id IN (SELECT p2.stack_id FROM dogs d JOIN photo p2 ON p2.asset_id=d.asset_id"
-                         " WHERE d.label=? AND d.score IS NOT NULL)", (one("dog"),)))
+                         " WHERE d.label=? AND d.score IS NOT NULL)", (one("dog"),), one("dog")))
             folder, _, day = one("shoot").partition("\x1f")
             return 200, dict(title=(folder or "(top folder)") + (" · " + day if day else ""),
                              tiles=self.tiles(con, "p.shoot=?", (one("shoot"),)))
