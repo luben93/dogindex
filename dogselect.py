@@ -132,7 +132,9 @@ def cmd_stack(args, db_open, edited_name, raw_ext=frozenset()):
                     parent[top(a)] = top(b)
                     by_name += 1
                 elif sim >= 0.985 and float(np.abs(box[a] - box[b]).max()) <= 0.03 \
+                        and not (core[a] and core[b]) \
                         and (edited[a] or edited[b] or folder[a] != folder[b]):
+                    # (two different camera numbers are two frames of a burst, however alike)
                     # the same picture, as far as the index can tell
                     parent[top(a)] = top(b)
                     by_twin += 1
@@ -140,7 +142,8 @@ def cmd_stack(args, db_open, edited_name, raw_ext=frozenset()):
         for a in group:
             if not edited[a] or top(a) != a or any(top(b) == a for b in group if b != a):
                 continue
-            cand = [b for b in group if b != a and not edited[b] and n_dogs[b] == n_dogs[a]]
+            cand = [b for b in group if b != a and not edited[b] and n_dogs[b] == n_dogs[a]
+                    and not (core[a] and core[b])]
             if not cand:
                 continue
             sims = sorted(((float(E[a] @ E[b]), b) for b in cand), reverse=True)
@@ -177,15 +180,18 @@ def cmd_stack(args, db_open, edited_name, raw_ext=frozenset()):
         first = prev = None
         for i in frames:
             join = False
-            if prev is not None and n_dogs[i] == n_dogs[prev]:
+            if prev is not None:
+                # the detector sometimes sees a second dog in one frame of a burst and not
+                # in the next: a frame that still looks the same stays in the stack
+                count = n_dogs[i] == n_dogs[prev]
                 gap = None if when[i] is None or when[prev] is None else when[i] - when[prev]  # type: ignore[operator]
                 near, start = float(E[i] @ E[prev]), float(E[i] @ E[first])
                 if gap is not None and gap <= args.burst_gap:
-                    join = near >= args.burst_sim
+                    join = near >= (args.burst_sim if count else args.near_sim)
                 elif gap is not None and gap <= args.near_gap:
                     join = near >= args.near_sim
                 elif gap is None or gap <= args.pose_gap:
-                    join = near >= args.pose_sim and start >= args.pose_sim - 0.1
+                    join = count and near >= args.pose_sim and start >= args.pose_sim - 0.1
             if join:
                 stack_of[i] = stack_of[prev]
             else:
@@ -236,22 +242,51 @@ def cmd_stack(args, db_open, edited_name, raw_ext=frozenset()):
 # ---------------------------------------------------------------- the page's side
 def write_zip(out, files):
     """Stream the files as one zip, uncompressed (photos do not shrink), to a writer that
-    cannot seek. Files that have gone missing are listed in a note inside the zip."""
+    cannot seek. Files that have gone missing are listed in a note inside the zip. If a
+    file breaks off while it is being read, the stream is cut short without its proper
+    end, so the browser reports a failed download instead of keeping half a photo."""
     import zipfile
 
     missing = []
     with zipfile.ZipFile(out, "w", zipfile.ZIP_STORED, allowZip64=True) as z:
-        for arc, path in files:
-            try:
-                src = open(path, "rb")
-                info = zipfile.ZipInfo.from_file(path, arc)
-            except OSError:
-                missing.append(arc)
-                continue
-            with src, z.open(info, "w", force_zip64=True) as dst:
-                shutil.copyfileobj(src, dst, 1 << 20)
-        if missing:
-            z.writestr("MISSING.txt", "These photos could not be read:\n" + "\n".join(missing) + "\n")
+        try:
+            for arc, path in files:
+                try:
+                    src = open(path, "rb")
+                    info = zipfile.ZipInfo.from_file(path, arc)
+                except OSError:
+                    missing.append(arc)
+                    continue
+                with src, z.open(info, "w", force_zip64=True) as dst:
+                    shutil.copyfileobj(src, dst, 1 << 20)
+            if missing:
+                z.writestr("MISSING.txt", "These photos could not be read:\n" + "\n".join(missing) + "\n")
+        except OSError:
+            out.dead = True
+            raise
+
+
+class Chunked:
+    """Writes a response of unknown length in HTTP/1.1 chunks. Only finish() ends it
+    properly; a response that stops without it is seen by the browser as failed."""
+
+    def __init__(self, raw):
+        self.raw, self.dead = raw, False
+
+    def write(self, data):
+        if data and not self.dead:
+            self.raw.write(b"%x\r\n" % len(data))
+            self.raw.write(data)
+            self.raw.write(b"\r\n")
+        return len(data)
+
+    def flush(self):
+        if not self.dead:
+            self.raw.flush()
+
+    def finish(self):
+        if not self.dead:
+            self.raw.write(b"0\r\n\r\n")
 
 
 class Select:

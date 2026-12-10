@@ -1528,14 +1528,14 @@ def cmd_xmp(args):
             for n in twins or [file]:
                 want[os.path.join(folder, n + ".xmp")].add(name)
 
-    # Photos starred on the Select page get five stars, also after the stars were reset
-    # by a download. Stars that were only cleared do not count.
+    # Photos that were starred on the Select page and downloaded get five stars. A star
+    # that has not been downloaded yet, or was cleared, does not count: it may still move.
     rated: set[str] = set()
     if con.execute("SELECT 1 FROM sqlite_master WHERE name='star_batch_items'").fetchone():
         for (ref,) in con.execute(
-                "SELECT a.ref FROM assets a WHERE a.source='folder' AND (a.id IN (SELECT asset_id FROM stars)"
-                " OR a.id IN (SELECT i.asset_id FROM star_batch_items i JOIN star_batches b ON b.id=i.batch"
-                " WHERE b.downloaded=1))"):
+                "SELECT a.ref FROM assets a WHERE a.source='folder' AND a.id IN"
+                " (SELECT i.asset_id FROM star_batch_items i JOIN star_batches b ON b.id=i.batch"
+                " WHERE b.downloaded=1)"):
             folder, file = os.path.split(ref)
             stem = os.path.splitext(file)[0]
             if file.lower() not in listing(folder):
@@ -1599,7 +1599,7 @@ def cmd_xmp(args):
     print(f"xmp: {len(create)} sidecars to create, {len(update)} to update, {len(remove)} to remove; "
           f"{same} already right")
     if rated:
-        print(f"xmp: {len(rated)} sidecars carry five stars for photos starred on the Select page")
+        print(f"xmp: {len(rated)} sidecars carry five stars for photos starred and downloaded on the Select page")
     if foreign or edited:
         print(f"xmp: left alone: {foreign} photos that already have a sidecar from another program, "
               f"{edited} sidecars that another program changed after this tool wrote them")
