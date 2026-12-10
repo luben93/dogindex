@@ -6,8 +6,12 @@ opens a photo.
 """
 from __future__ import annotations
 
+import hashlib
 import os
 import re
+import shutil
+import threading
+import time
 from collections import Counter, defaultdict
 from datetime import datetime
 
@@ -24,9 +28,17 @@ CREATE TABLE IF NOT EXISTS photo(
 CREATE INDEX IF NOT EXISTS photo_stack ON photo(stack_id);
 CREATE INDEX IF NOT EXISTS photo_shoot ON photo(shoot);
 CREATE TABLE IF NOT EXISTS stars(asset_id TEXT PRIMARY KEY, at TEXT);
-CREATE TABLE IF NOT EXISTS star_batches(id INTEGER PRIMARY KEY AUTOINCREMENT, at TEXT, n INTEGER);
+CREATE TABLE IF NOT EXISTS star_batches(id INTEGER PRIMARY KEY AUTOINCREMENT, at TEXT, n INTEGER,
+  downloaded INTEGER DEFAULT 0);
 CREATE TABLE IF NOT EXISTS star_batch_items(batch INTEGER, asset_id TEXT, PRIMARY KEY(batch, asset_id));
 """
+
+
+def prepare_db(con):
+    con.executescript(SCHEMA)
+    if "downloaded" not in [r[1] for r in con.execute("PRAGMA table_info(star_batches)")]:
+        con.execute("ALTER TABLE star_batches ADD COLUMN downloaded INTEGER DEFAULT 0")
+    con.commit()
 
 
 def core_of(name: str) -> str:
@@ -44,11 +56,11 @@ def seconds_of(taken: str) -> float | None:
         return None
 
 
-def cmd_stack(args, db_open, edited_name):
+def cmd_stack(args, db_open, edited_name, raw_ext=frozenset()):
     """Fold photos into stacks: copies of the same shot, bursts, and later frames of the
     same pose. Fills the `photo` table from scratch each time; stars are kept elsewhere."""
     con = db_open(args.work)
-    con.executescript(SCHEMA)
+    prepare_db(con)
     assets = con.execute(
         "SELECT id, folder, taken_at, edited, n_dogs FROM assets"
         " WHERE n_dogs > 0 AND source='folder'").fetchall()
@@ -61,8 +73,10 @@ def cmd_stack(args, db_open, edited_name):
     folder = [a["folder"] or "" for a in assets]
     when = [seconds_of(a["taken_at"]) for a in assets]
     day = [(a["taken_at"] or "")[:10] for a in assets]
-    edited = np.array([bool(a["edited"]) if a["edited"] is not None else edited_name(nm)
-                       for a, nm in zip(assets, name)])
+    # a TIFF is always something a person exported
+    edited = np.array([(bool(a["edited"]) if a["edited"] is not None else edited_name(nm))
+                       or nm.lower().endswith((".tif", ".tiff")) for a, nm in zip(assets, name)])
+    raw = [os.path.splitext(nm)[1].lower() in raw_ext for nm in name]
     n_dogs = np.array([a["n_dogs"] for a in assets])
     core = [core_of(nm) for nm in name]
 
@@ -142,7 +156,7 @@ def cmd_stack(args, db_open, edited_name):
     for members in sets.values():
         if len(members) == 1:
             continue
-        original = sorted(members, key=lambda i: (edited[i], len(ids[i]), ids[i]))[0]
+        original = sorted(members, key=lambda i: (not raw[i], edited[i], len(ids[i]), ids[i]))[0]
         for i in members:
             lead[i] = original
         edited_any[original] = edited[members].any()
@@ -200,6 +214,11 @@ def cmd_stack(args, db_open, edited_name):
         [(ids[i], folder[lead[i]] + "\x1f" + day[lead[i]], day[lead[i]], int(stack_of[i]), int(pos[i]),
           None if lead[i] == i else ids[lead[i]], int(edited_any[lead[i]]), int(n_dogs[i]), float(pre[i]))
          for i in range(n)])
+    # a star always sits on the frame itself, also when the file it was given to has
+    # since been recognised as a copy of another
+    con.execute("INSERT OR IGNORE INTO stars(asset_id, at) SELECT p.same_as, s.at FROM stars s"
+                " JOIN photo p ON p.asset_id=s.asset_id WHERE p.same_as IS NOT NULL")
+    con.execute("DELETE FROM stars WHERE asset_id IN (SELECT asset_id FROM photo WHERE same_as IS NOT NULL)")
     con.commit()
     sizes = Counter(len(v) for v in members.values())
     shown = n - copies
@@ -212,3 +231,283 @@ def cmd_stack(args, db_open, edited_name):
               "(run the dates step to improve this)")
     held = sum(1 for v in members.values() if any(edited_any[i] for i in v))
     print(f"stack: {held} stacks hold a frame that was edited")
+
+
+# ---------------------------------------------------------------- the page's side
+def write_zip(out, files):
+    """Stream the files as one zip, uncompressed (photos do not shrink), to a writer that
+    cannot seek. Files that have gone missing are listed in a note inside the zip."""
+    import zipfile
+
+    missing = []
+    with zipfile.ZipFile(out, "w", zipfile.ZIP_STORED, allowZip64=True) as z:
+        for arc, path in files:
+            try:
+                src = open(path, "rb")
+                info = zipfile.ZipInfo.from_file(path, arc)
+            except OSError:
+                missing.append(arc)
+                continue
+            with src, z.open(info, "w", force_zip64=True) as dst:
+                shutil.copyfileobj(src, dst, 1 << 20)
+        if missing:
+            z.writestr("MISSING.txt", "These photos could not be read:\n" + "\n".join(missing) + "\n")
+
+
+class Select:
+    """What the Select view of the review page asks for: shoots, stacks, stars, small
+    pictures of whole photos, and the files behind a set of stars."""
+
+    def __init__(self, work, folder, crop_url, render, raw_ext, hidden):
+        self.work, self.folder = work, folder
+        self.crop_url, self.render, self.raw_ext, self.hidden = crop_url, render, raw_ext, hidden
+        self.thumbs = work / "thumbs"
+        self.gate = threading.Semaphore(4)      # at most four photos fetched at a time
+        self.cache: dict = {}
+        self.sizes: dict = {}
+        self.cache_lock = threading.Lock()
+
+    # ---- helpers
+    def crops_for(self, con, ids) -> dict:
+        """The picture of the biggest dog in each of these photos."""
+        out = {}
+        ids = list(ids)
+        for k in range(0, len(ids), 500):
+            part = ids[k:k + 500]
+            for a, i, _ in con.execute(
+                    "SELECT asset_id, idx, max((x2-x1)*(y2-y1)) FROM dogs WHERE asset_id IN (%s)"
+                    " GROUP BY asset_id" % ",".join("?" * len(part)), part):
+                out[a] = self.crop_url(a, i)
+        return out
+
+    def originals(self, ref: str) -> list:
+        """The files that are this shot as the camera made it: the photo itself and, for
+        a JPG, the RAW file of the same name next to it."""
+        if not self.folder:
+            return []
+        p = (self.folder / ref).resolve()
+        if self.folder not in p.parents:
+            return []
+        out = [p] if p.is_file() else []
+        if p.suffix.lower() not in self.raw_ext:
+            try:
+                out += [p.parent / n for n in sorted(os.listdir(p.parent))
+                        if os.path.splitext(n)[0].lower() == p.stem.lower()
+                        and os.path.splitext(n)[1].lower() in self.raw_ext]
+            except OSError:
+                pass
+        return out
+
+    def weight(self, ref: str):
+        if ref not in self.sizes:
+            files = self.originals(ref)
+            self.sizes[ref] = (len(files), sum(f.stat().st_size for f in files))
+        return self.sizes[ref]
+
+    def cached(self, key, make):
+        with self.cache_lock:
+            got = self.cache.get(key)
+            if not got or time.time() - got[0] > 60:
+                got = self.cache[key] = (time.time(), make())
+            return got[1]
+
+    def thumb(self, con, ref: str):
+        """A small JPEG of the whole photo, made the first time it is asked for."""
+        if not con.execute("SELECT 1 FROM assets WHERE id=? AND source='folder'", (ref,)).fetchone():
+            return None
+        h = hashlib.sha1(ref.encode()).hexdigest()
+        p = self.thumbs / h[:2] / (h + ".jpg")
+        if p.is_file():
+            return p.read_bytes()
+        if not self.render:
+            return None
+        with self.gate:
+            if p.is_file():
+                return p.read_bytes()
+            try:
+                data = self.render(ref, 640)
+            except Exception:
+                return None
+        p.parent.mkdir(parents=True, exist_ok=True)
+        tmp = p.with_name(f"{h}.{threading.get_ident()}.tmp")
+        tmp.write_bytes(data)
+        os.replace(tmp, p)
+        return data
+
+    def batch_files(self, con, batch: int) -> list:
+        out = []
+        for (ref,) in con.execute(
+                "SELECT a.ref FROM star_batch_items i JOIN assets a ON a.id=i.asset_id"
+                " WHERE i.batch=? ORDER BY a.ref", (batch,)):
+            out += [(str(f.relative_to(self.folder)), f) for f in self.originals(ref)]
+        return out
+
+    # ---- lists
+    def shoots(self, con):
+        by: dict = {}
+        for r in con.execute(
+                "SELECT p.asset_id, p.shoot, p.stack_id, p.pre, p.edited_any, s.asset_id IS NOT NULL AS star"
+                " FROM photo p LEFT JOIN stars s ON s.asset_id=p.asset_id WHERE p.same_as IS NULL"):
+            g = by.get(r["shoot"])
+            if g is None:
+                g = by[r["shoot"]] = dict(stacks=set(), ed=set(), photos=0, stars=0, best=-1.0, cover="")
+            g["stacks"].add(r["stack_id"])
+            g["photos"] += 1
+            g["stars"] += r["star"]
+            if r["edited_any"]:
+                g["ed"].add(r["stack_id"])
+            if r["pre"] > g["best"]:
+                g["best"], g["cover"] = r["pre"], r["asset_id"]
+        crops = self.crops_for(con, [g["cover"] for g in by.values()])
+        out = []
+        for key, g in by.items():
+            folder, _, day = key.partition("\x1f")
+            out.append(dict(key=key, name=folder or "(top folder)", day=day, stacks=len(g["stacks"]),
+                            photos=g["photos"], edited=len(g["ed"]), stars=g["stars"],
+                            crop=crops.get(g["cover"], "")))
+        out.sort(key=lambda g: (g["day"] or "0", g["name"]), reverse=True)
+        return out
+
+    def dogs(self, con):
+        by: dict = {}
+        starred = {r[0] for r in con.execute("SELECT asset_id FROM stars")}
+        for r in con.execute(
+                "SELECT d.label, p.stack_id, p.asset_id, p.pre, p.edited_any FROM dogs d JOIN photo p"
+                " ON p.asset_id=d.asset_id WHERE p.same_as IS NULL AND d.score IS NOT NULL"
+                " AND d.label NOT LIKE 'Unknown dog %' AND d.label NOT LIKE '%(other dog?)'"
+                " AND d.label NOT IN (?, 'Unsorted', 'Not a clean photo')", (self.hidden,)):
+            g = by.get(r["label"])
+            if g is None:
+                g = by[r["label"]] = dict(stacks=set(), ed=set(), photos=0, stars=0, best=-1.0, cover="")
+            g["stacks"].add(r["stack_id"])
+            g["photos"] += 1
+            g["stars"] += r["asset_id"] in starred
+            if r["edited_any"]:
+                g["ed"].add(r["stack_id"])
+            if r["pre"] > g["best"]:
+                g["best"], g["cover"] = r["pre"], r["asset_id"]
+        crops = self.crops_for(con, [g["cover"] for g in by.values()])
+        out = [dict(key=label, name=label, day="", stacks=len(g["stacks"]), photos=g["photos"],
+                    edited=len(g["ed"]), stars=g["stars"], crop=crops.get(g["cover"], ""))
+               for label, g in by.items()]
+        out.sort(key=lambda g: -g["stacks"])
+        return out
+
+    def tiles(self, con, where: str, params: tuple):
+        """One entry per stack: the frame to show, and what the stack holds."""
+        starred = {r[0] for r in con.execute("SELECT asset_id FROM stars")}
+        stacks: dict = {}
+        for r in con.execute(
+                "SELECT p.asset_id, p.stack_id, p.pos, p.same_as, p.edited_any, p.pre, a.taken_at"
+                " FROM photo p JOIN assets a ON a.id=p.asset_id WHERE " + where, params):
+            s = stacks.setdefault(r["stack_id"], dict(frames=[], copies=0))
+            if r["same_as"]:
+                s["copies"] += 1
+            else:
+                s["frames"].append(r)
+        out = []
+        for sid, s in stacks.items():
+            frames = sorted(s["frames"], key=lambda r: r["pos"])
+            if not frames:
+                continue
+            stars = [r["asset_id"] for r in frames if r["asset_id"] in starred]
+            edited = [r for r in frames if r["edited_any"]]
+            # shown: the starred frame, else one that was edited before, else the best
+            show = next((r for r in frames if r["asset_id"] in starred), None) or (edited[0] if edited else frames[0])
+            times = [r["taken_at"] for r in frames if r["taken_at"]]
+            out.append(dict(s=sid, a=show["asset_id"], n=len(frames), c=s["copies"], e=len(edited),
+                            star=stars[0] if stars else None, stars=len(stars),
+                            t=min(times) if times else "", q=round(max(r["pre"] for r in frames), 2)))
+        crops = self.crops_for(con, [t["a"] for t in out])
+        for t in out:
+            t["crop"] = crops.get(t["a"], "")
+        out.sort(key=lambda t: (t["t"] == "", t["t"], t["s"]))
+        return out
+
+    def frames(self, con, stack: int):
+        starred = {r[0] for r in con.execute("SELECT asset_id FROM stars")}
+        rows = con.execute(
+            "SELECT p.asset_id, p.pos, p.same_as, p.edited_any, p.pre, a.taken_at FROM photo p"
+            " JOIN assets a ON a.id=p.asset_id WHERE p.stack_id=? ORDER BY p.pos", (stack,)).fetchall()
+        copies = defaultdict(list)
+        for r in rows:
+            if r["same_as"]:
+                copies[r["same_as"]].append(r["asset_id"])
+        crops = self.crops_for(con, [r["asset_id"] for r in rows])
+        return [dict(a=r["asset_id"], name=r["asset_id"].rsplit("/", 1)[-1], t=(r["taken_at"] or "")[:19],
+                     e=bool(r["edited_any"]), star=r["asset_id"] in starred, copies=copies.get(r["asset_id"], []),
+                     crop=crops.get(r["asset_id"], "")) for r in rows if not r["same_as"]]
+
+    def star_state(self, con):
+        refs = [r[0] for r in con.execute("SELECT a.ref FROM stars s JOIN assets a ON a.id=s.asset_id")]
+        files = size = 0
+        for ref in refs:
+            n, b = self.weight(ref)
+            files, size = files + n, size + b
+        return dict(n=len(refs), files=files, bytes=size, can_download=bool(self.folder))
+
+    # ---- requests
+    def get(self, path: str, q: dict, con):
+        one = lambda k: q.get(k, [""])[0]
+        if path == "/api/shoots":
+            ready = bool(con.execute("SELECT 1 FROM photo LIMIT 1").fetchone())
+            by = "dog" if one("by") == "dog" else "shoot"
+            items = self.cached(by, lambda: self.dogs(con) if by == "dog" else self.shoots(con)) if ready else []
+            return 200, dict(ready=ready, by=by, items=items)
+        if path == "/api/select":
+            if one("stack"):
+                return 200, dict(frames=self.frames(con, int(one("stack"))))
+            if one("starred"):
+                return 200, dict(title="Starred", tiles=self.tiles(
+                    con, "p.stack_id IN (SELECT p2.stack_id FROM photo p2 JOIN stars s ON s.asset_id=p2.asset_id)", ()))
+            if one("dog"):
+                return 200, dict(title=one("dog"), tiles=self.tiles(
+                    con, "p.stack_id IN (SELECT p2.stack_id FROM dogs d JOIN photo p2 ON p2.asset_id=d.asset_id"
+                         " WHERE d.label=? AND d.score IS NOT NULL)", (one("dog"),)))
+            folder, _, day = one("shoot").partition("\x1f")
+            return 200, dict(title=(folder or "(top folder)") + (" · " + day if day else ""),
+                             tiles=self.tiles(con, "p.shoot=?", (one("shoot"),)))
+        if path == "/api/stars":
+            return 200, self.star_state(con)
+        if path == "/api/batches":
+            return 200, [dict(r) for r in con.execute(
+                "SELECT id, at, n, downloaded FROM star_batches ORDER BY id DESC LIMIT 200")]
+        return None
+
+    def post(self, path: str, body: dict, con):
+        """Changes to the stars. The caller holds the page's edit lock."""
+        with self.cache_lock:
+            self.cache.clear()
+        if path == "/api/star":
+            row = con.execute("SELECT coalesce(same_as, asset_id) AS lead, stack_id FROM photo WHERE asset_id=?",
+                              (str(body.get("asset", "")),)).fetchone()
+            if not row:
+                return 404, "no such photo"
+            if body.get("on"):
+                # one star per stack: it moves
+                con.execute("DELETE FROM stars WHERE asset_id IN (SELECT asset_id FROM photo WHERE stack_id=?)",
+                            (row["stack_id"],))
+                con.execute("INSERT OR REPLACE INTO stars(asset_id, at) VALUES(?, datetime('now','localtime'))",
+                            (row["lead"],))
+            else:
+                con.execute("DELETE FROM stars WHERE asset_id=?", (row["lead"],))
+            con.commit()
+            return 200, dict(star=row["lead"] if body.get("on") else None, **self.star_state(con))
+        if path == "/api/star-batch":
+            # the stars become a numbered set that can be fetched any number of times
+            n = con.execute("SELECT count(*) FROM stars").fetchone()[0]
+            if not n:
+                return 400, "nothing is starred"
+            batch = con.execute(
+                "INSERT INTO star_batches(at, n, downloaded) VALUES(datetime('now','localtime'), ?, ?)",
+                (n, int(bool(body.get("download"))))).lastrowid
+            con.execute("INSERT INTO star_batch_items(batch, asset_id) SELECT ?, asset_id FROM stars", (batch,))
+            con.execute("DELETE FROM stars")
+            con.commit()
+            return 200, dict(id=batch, n=n)
+        if path == "/api/star-restore":
+            n = con.execute("INSERT OR IGNORE INTO stars(asset_id, at) SELECT asset_id, datetime('now','localtime')"
+                            " FROM star_batch_items WHERE batch=?", (int(body.get("id", 0)),)).rowcount
+            con.commit()
+            return 200, dict(n=n)
+        return None

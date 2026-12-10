@@ -11,9 +11,10 @@
 #   ./dog.sh named     analyse folders whose name contains a dog name from WORK_DIR/names.txt
 #   ./dog.sh dates     read the capture date of every dog photo, for the per-day view
 #   ./dog.sh cluster   group the dogs (same as "Re-learn" on the page)
+#   ./dog.sh stack     fold look-alike frames into stacks for the Select page (a minute; reads no photos)
 #   ./dog.sh xmp       dog names as keywords in .xmp files next to the photos, for other photo
 #                      programs. Shows the plan; writes only when WRITE_XMP=on in config.env
-#   ./dog.sh nightly   pick up new photos end to end: list, analyse, dates, regroup (+ xmp if on)
+#   ./dog.sh nightly   pick up new photos end to end: list, analyse, dates, regroup, stack (+ xmp if on)
 set -euo pipefail
 cd "$(dirname "$0")"
 [ -f config.env ] || { echo "no config.env: cp config.example.env config.env and fill it in" >&2; exit 1; }
@@ -53,10 +54,11 @@ case "${1:-}" in
     analyze --match "(^|.*[^a-zA-Zà-ÿ])(?i:$names)([^a-zA-Zà-ÿ]|\$)" && run faces ;;
   dates)   run dates --io-threads "${IO_THREADS:-12}" ;;
   cluster) run cluster ;;
+  stack)   run stack ;;
   xmp)     xmp ;;
   nightly)
     [ -z "${PHOTOS_REMOTE:-}" ] || "$0" mount
     run scan && analyze && run faces && run dates --io-threads "${IO_THREADS:-12}" \
-      && run cluster && { [ "${WRITE_XMP:-off}" != on ] || xmp; } ;;
-  *) sed -n '2,16p' "$0" ;;
+      && run cluster && run stack && { [ "${WRITE_XMP:-off}" != on ] || xmp; } ;;
+  *) sed -n '2,17p' "$0" ;;
 esac

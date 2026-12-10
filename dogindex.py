@@ -1431,12 +1431,34 @@ def cmd_ref(args):
             print(f"    {k:4d}  {f}")
 
 
-def xmp_packet(names: list[str], root: str) -> bytes:
+def xmp_packet(names: list[str], root: str, rating: int = 0) -> bytes:
     """A sidecar holding nothing but the dog names, in the three keyword fields that
-    Lightroom, darktable, digiKam and Immich read."""
+    Lightroom, darktable, digiKam and Immich read, and a star rating for photos that
+    were starred on the Select page."""
     from xml.sax.saxutils import escape
 
     li = lambda items: "".join(f"<rdf:li>{escape(x)}</rdf:li>" for x in items)
+    if rating:
+        words = (
+            f'   <dc:subject><rdf:Bag>{li(names)}</rdf:Bag></dc:subject>\n'
+            f'   <lr:hierarchicalSubject><rdf:Bag>{li(f"{root}|{n}" for n in names)}</rdf:Bag></lr:hierarchicalSubject>\n'
+            f'   <digiKam:TagsList><rdf:Seq>{li(f"{root}/{n}" for n in names)}</rdf:Seq></digiKam:TagsList>\n'
+        ) if names else ""
+        return (
+            '<?xpacket begin="\ufeff" id="W5M0MpCehiHzreSzNTczkc9d"?>\n'
+            '<x:xmpmeta xmlns:x="adobe:ns:meta/" x:xmptk="dog-index">\n'
+            ' <rdf:RDF xmlns:rdf="http://www.w3.org/1999/02/22-rdf-syntax-ns#">\n'
+            '  <rdf:Description rdf:about=""\n'
+            '    xmlns:xmp="http://ns.adobe.com/xap/1.0/"\n'
+            '    xmlns:dc="http://purl.org/dc/elements/1.1/"\n'
+            '    xmlns:lr="http://ns.adobe.com/lightroom/1.0/"\n'
+            '    xmlns:digiKam="http://www.digikam.org/ns/1.0/">\n'
+            f'   <xmp:Rating>{int(rating)}</xmp:Rating>\n'
+            f'{words}'
+            '  </rdf:Description>\n'
+            ' </rdf:RDF>\n'
+            '</x:xmpmeta>\n'
+            '<?xpacket end="w"?>\n').encode()
     return (
         '<?xpacket begin="\ufeff" id="W5M0MpCehiHzreSzNTczkc9d"?>\n'
         '<x:xmpmeta xmlns:x="adobe:ns:meta/" x:xmptk="dog-index">\n'
@@ -1506,6 +1528,29 @@ def cmd_xmp(args):
             for n in twins or [file]:
                 want[os.path.join(folder, n + ".xmp")].add(name)
 
+    # Photos starred on the Select page get five stars, also after the stars were reset
+    # by a download. Stars that were only cleared do not count.
+    rated: set[str] = set()
+    if con.execute("SELECT 1 FROM sqlite_master WHERE name='star_batch_items'").fetchone():
+        for (ref,) in con.execute(
+                "SELECT a.ref FROM assets a WHERE a.source='folder' AND (a.id IN (SELECT asset_id FROM stars)"
+                " OR a.id IN (SELECT i.asset_id FROM star_batch_items i JOIN star_batches b ON b.id=i.batch"
+                " WHERE b.downloaded=1))"):
+            folder, file = os.path.split(ref)
+            stem = os.path.splitext(file)[0]
+            if file.lower() not in listing(folder):
+                continue
+            if args.xmp_naming == "stem":
+                paths = [os.path.join(folder, stem + ".xmp")]
+            else:
+                twins = [n for low, n in listing(folder).items()
+                         if os.path.splitext(n)[0] == stem and os.path.splitext(low)[1] in IMG_EXT | RAW_EXT | {".psd"}]
+                paths = [os.path.join(folder, n + ".xmp") for n in twins or [file]]
+            for path in paths:
+                rated.add(path)
+                want[path] |= set()
+    stars_of = lambda path: 5 if path in rated else 0
+
     mine = {r["path"]: r for r in con.execute("SELECT * FROM xmp_written")}
 
     def still_mine(path: str) -> str:
@@ -1535,7 +1580,7 @@ def cmd_xmp(args):
         elif not (state := still_mine(path)):
             edited += 1
         elif (state == "yes" and mine[path]["mtime"]
-              and mine[path]["sha"] == hashlib.sha256(xmp_packet(names, tag_root)).hexdigest()):
+              and mine[path]["sha"] == hashlib.sha256(xmp_packet(names, tag_root, stars_of(path))).hexdigest()):
             same += 1
         else:
             update.append((path, names))
@@ -1553,6 +1598,8 @@ def cmd_xmp(args):
     dogs = Counter(n for _, names in create + update for n in names)
     print(f"xmp: {len(create)} sidecars to create, {len(update)} to update, {len(remove)} to remove; "
           f"{same} already right")
+    if rated:
+        print(f"xmp: {len(rated)} sidecars carry five stars for photos starred on the Select page")
     if foreign or edited:
         print(f"xmp: left alone: {foreign} photos that already have a sidecar from another program, "
               f"{edited} sidecars that another program changed after this tool wrote them")
@@ -1572,7 +1619,7 @@ def cmd_xmp(args):
     done = failed = 0
     todo = create + update
     for at in range(0, len(todo), 200):
-        batch = [(path, names, xmp_packet(names, tag_root)) for path, names in todo[at:at + 200]]
+        batch = [(path, names, xmp_packet(names, tag_root, stars_of(path))) for path, names in todo[at:at + 200]]
         # Note what is about to be written before writing it, so that a run that is
         # stopped halfway still recognises its own files next time.
         for path, names, data in batch:
@@ -1628,7 +1675,7 @@ def cmd_stack(args):
     import dogselect
     import dogweb
 
-    dogselect.cmd_stack(args, db_open, dogweb.edited_name)
+    dogselect.cmd_stack(args, db_open, dogweb.edited_name, RAW_EXT)
 
 
 def cmd_serve(args):
@@ -1658,7 +1705,7 @@ def cmd_serve(args):
         lines = [l for l in out.stdout.splitlines() if l.startswith("cluster: ") and "dog crops ->" in l]
         return lines[-1][9:] if lines else "regrouped"
 
-    dogweb.serve(args, db_open, recluster, HIDDEN, render)
+    dogweb.serve(args, db_open, recluster, HIDDEN, render, RAW_EXT)
 
 
 def main():

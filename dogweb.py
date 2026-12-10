@@ -39,12 +39,20 @@ button.s{padding:1px 8px;font-size:12px;margin-left:4px}
 h3{font-size:14px;margin:18px 0 8px;color:#c9d3df;border-top:1px solid #2d3644;padding-top:10px}h3 span{color:#9aa8b8;font-weight:400}
 .g.k{grid-template-columns:repeat(6,1fr)}.g.k .c img{height:calc((100vh - 350px)/2);min-height:120px}.c.out{opacity:.25}.g.k3 .c img{height:calc((100vh - 390px)/3);min-height:100px}
 .g.d{grid-template-columns:repeat(auto-fill,minmax(130px,1fr))}.g.d .c img{height:140px}
-#bar{position:fixed;left:0;right:0;bottom:0;background:#1d2128;border-top:1px solid #3a4352;padding:12px 24px;display:flex;gap:8px;align-items:center;flex-wrap:wrap}
-#bar[hidden]{display:none}#msg{color:#9aa8b8}
+#bar,#starbar{position:fixed;left:0;right:0;bottom:0;background:#1d2128;border-top:1px solid #3a4352;padding:12px 24px;display:flex;gap:8px;align-items:center;flex-wrap:wrap}
+#bar[hidden],#starbar[hidden],#stk[hidden]{display:none}#msg{color:#9aa8b8}
+.j{display:flex;flex-wrap:wrap;gap:6px}.j:after{content:'';flex-grow:1000000}
+.t{position:relative;flex:1 1 auto;max-width:100%;background:#0e1014;border-radius:5px;overflow:hidden;cursor:pointer;outline:3px solid transparent}
+.t img{height:100%;min-width:100%;object-fit:cover;display:block;opacity:0;transition:opacity .2s}.t img.in{opacity:1}.t.on,.c.on{outline-color:#f5c542}
+.t .b{position:absolute;left:6px;bottom:6px;display:flex;gap:4px;font-size:12px}.t .b i{font-style:normal;background:#000b;border-radius:3px;padding:1px 6px}.t .b i.e{background:#6fc3ff}
+.t .st{position:absolute;top:5px;right:5px;background:#000a;border:0;color:#fff;font-size:20px;line-height:1;padding:4px 8px}.t.on .st{color:#f5c542}
+#stk{position:fixed;inset:0;background:#000d;z-index:6;overflow:auto;padding:24px}.pn{background:#1d2128;border-radius:8px;padding:16px}
+.g.f{grid-template-columns:repeat(auto-fill,minmax(300px,1fr))}.g.f .c img{height:330px}label{color:#9aa8b8}
 </style>
 <header><a onclick="go('')">Dog index</a><span id=stat></span>
 <span id=msg style="flex:0 1 auto"></span>
 <button class=p onclick="location.hash='decide'" title="One screen of photos at a time: say which dog it is, or skip">Decide</button>
+<button class=p onclick="location.hash='select'" title="Choose photos: look-alike frames are folded into stacks, star the ones to keep and download them">Select</button>
 <button id=restore hidden onclick="restoreRelearn()"></button>
 <button id=undo hidden onclick="undoLast()"></button>
 <button id=relearn title="Regroup the photos you have not named yourself, learning from your edits">Re-learn from my edits</button></header>
@@ -59,6 +67,11 @@ h3{font-size:14px;margin:18px 0 8px;color:#c9d3df;border-top:1px solid #2d3644;p
 <button onclick="moveSel('hide')" title="Remove from the index">Not a dog / hide</button>
 <button onclick="resetSel()" title="Drop your manual name; decided again at the next re-learn">Back to automatic</button>
 <button onclick="clearSel()">Clear selection</button></div>
+<div id=starbar hidden><b class=w>&#9733; <span id=starn></span> starred</b><span id=starw></span>
+<button class=p id=stardl onclick="downloadStars()" title="One zip with the original files of every starred photo, RAW included. The stars are then reset; the set stays under Earlier selections.">Download all</button>
+<button onclick="location.hash='select/starred'">Show starred</button>
+<button onclick="clearStars()" title="Take all stars away. They are kept as a set under Earlier selections.">Clear</button></div>
+<div id=stk hidden onclick="closeStack()"></div>
 <datalist id=names></datalist><img id=zoom>
 <script>
 const $=s=>document.querySelector(s), esc=s=>String(s).replace(/[&<>"]/g,c=>({'&':'&amp;','<':'&lt;','>':'&gt;','"':'&quot;'}[c]));
@@ -92,7 +105,9 @@ window.onhashchange=()=>{zoomOff();render()};
 setInterval(()=>{if($('#zoom').style.display=='block'&&!document.querySelector('.c[data-i]:hover'))zoomOff()},400);
 async function render(){
   cur=location.hash.startsWith('#g=')?decodeURIComponent(location.hash.slice(3)):'';
-  clearSel(false);zoomOff();
+  clearSel(false);zoomOff();closeStack();
+  if(location.hash.startsWith('#select'))return selectView();
+  $('#starbar').hidden=true;
   const groups=await api('/api/groups');
   $('#names').innerHTML=groups.filter(g=>g.named).map(g=>`<option value="${esc(g.label)}">`).join('');
   api('/api/history').then(h=>{const r=$('#restore');r.hidden=!h.snap;if(h.snap){r.textContent='Back to before re-learn ('+h.snap.at.slice(5,16)+')';r.title='Puts every group back as it was before the latest re-learn. Before it: '+h.snap.note+'. The five latest re-learns can be taken back, newest first. Names you gave since then are kept and applied at the next re-learn.'}
@@ -162,6 +177,76 @@ async function answer(label){
   const r=await api('/api/assign',label===null?{crops:keep,hide:true}:{crops:keep,label});
   sessionStorage.dogSkip=JSON.stringify([...skipList(),dec.label]);
   say(label===null?`${r.changed} hidden`:`${r.changed} photos named ${label}`);render()}
+// ---- Select: choosing photos. One picture per stack of look-alike frames; a star marks
+// the frame to keep. Stars are downloaded together and then reset.
+let S={by:{},tiles:[],items:[],frames:[],open:null,h:''};
+const enc=encodeURIComponent,mb=b=>b>=1e9?(b/1e9).toFixed(1)+' GB':Math.round(b/1e6)+' MB';
+const pic=(a,crop)=>`<img loading=lazy class=in src="/thumb?id=${enc(a)}" onerror="this.onerror=null;this.src='${crop}'">`;
+// in the collage the dog itself is shown at once, and the whole photo fades in over it when it has arrived
+const tpic=(a,crop)=>`<img loading=lazy src="/thumb?id=${enc(a)}" onload="this.className='in'" onerror="this.remove()">`;
+const many=(n,one,more)=>n+' '+(n==1?one:more||one+'s');
+function showStars(st){const on=location.hash.startsWith('#select');$('#starbar').hidden=!st.n||!on;$('#starn').textContent=st.n;
+  $('#starw').textContent=st.can_download?`${st.files} files, ${mb(st.bytes)}`:'the photo folder is not attached, so nothing can be downloaded';$('#stardl').disabled=!st.can_download}
+async function starBar(){try{showStars(await api('/api/stars'))}catch(e){$('#starbar').hidden=true}}
+const selHead=()=>`<div class=row><button onclick="location.hash='select'">Shoots and dogs</button><button onclick="location.hash='select/starred'">Starred</button><button onclick="location.hash='select/past'">Earlier selections</button></div>`;
+async function selectView(){
+  more=null;crops=[];$('#stat').textContent='';
+  const h=location.hash.slice(8);starBar();
+  if(h=='past')return pastView();
+  if(h)return collage(h);
+  const by=localStorage.selBy||'shoot',d=await api('/api/shoots?by='+by);
+  if(!d.ready){$('#main').innerHTML='<h1>Select photos</h1><p class=sub>The photos have not been put into stacks yet. Run <b>./dog.sh stack</b> first: it takes a minute and does not read the photos again.</p>';return}
+  S.items=d.items;
+  $('#main').innerHTML=`<h1>Select photos</h1><p class=sub>Frames that look alike (a burst, the same pose a moment later, copies of one shot) are folded into a stack, so there is far less to look through. Open a ${by=='dog'?'dog':'shoot'}, star the photos to keep, then download them all at once.</p>${selHead()}
+  <div class=row><button ${by=='shoot'?'class=p':''} onclick="localStorage.selBy='shoot';render()">By shoot</button><button ${by=='dog'?'class=p':''} onclick="localStorage.selBy='dog';render()">By dog</button>
+  <input id=selq placeholder="filter by ${by=='dog'?'name':'folder or date'}" oninput="drawItems()"><label><input type=checkbox id=selne onchange="drawItems()" style="min-width:0"> only where something is not edited yet</label></div><div class=g id=grid></div>`;
+  drawItems()}
+function drawItems(){const f=$('#selq').value.toLowerCase(),ne=$('#selne').checked,kind=(localStorage.selBy||'shoot')=='dog'?'d':'s';
+  const L=S.items.filter(g=>(!f||(g.name+' '+g.day).toLowerCase().includes(f))&&(!ne||g.edited<g.stacks));let at=0;
+  const card=g=>`<div class=c title="${esc(g.name)}" onclick="location.hash='select/${kind}='+enc(${esc(JSON.stringify(g.key))})"><img loading=lazy src="${g.crop}"><div><b>${esc(g.name.split('/').slice(-2).join(' / '))}</b>${g.day?' · '+g.day:''}<br>${many(g.stacks,'stack')} · ${many(g.photos,'photo')}${g.edited?` · <span class=e>${g.edited} edited</span>`:''}${g.stars?` · <span class=w>&#9733; ${g.stars}</span>`:''}</div></div>`;
+  const next=()=>{const h=L.slice(at,at+300).map(card).join('');at+=300;return h};
+  $('#grid').innerHTML=next()||'<p class=sub>Nothing matches.</p>';more=()=>{$('#grid').insertAdjacentHTML('beforeend',next());if(at>=L.length)more=null};fillMore()}
+async function collage(h){
+  const v=decodeURIComponent(h.slice(2)),d=await api('/api/select?'+(h=='starred'?'starred=1':(h[0]=='d'?'dog=':'shoot=')+enc(v)));
+  S.tiles=d.tiles;S.by={};for(const t of d.tiles)S.by[t.s]=t;S.title=d.title;S.h=h;drawCollage()}
+function drawCollage(){
+  const order=localStorage.selOrder||'time',ne=localStorage.selNotEd=='1',size=localStorage.selSize||'m',H={s:150,m:230,l:340}[size];
+  let T=S.tiles.filter(t=>!ne||!t.e);
+  if(order=='best')T=[...T].sort((a,b)=>(b.star?1:0)-(a.star?1:0)||(b.e?1:0)-(a.e?1:0)||b.q-a.q);
+  // best first: the top of the list gets a taller row
+  const big=order=='best'?Math.min(24,Math.ceil(T.length*.12)):0;let at=0;
+  const tile=(t,k)=>{const h=k<big?Math.round(H*1.5):H;return `<div class="t${t.star?' on':''}" data-s=${t.s} style="height:${h}px;min-width:${Math.round(h*.6)}px;background:#0e1014 url('${t.crop}') center/cover" onclick="openStack(${t.s})" title="${t.n>1?t.n+' similar frames - click to see them all':'A single frame - click to see it larger'}${t.t?' · '+t.t.slice(0,16).replace('T',' '):''}">${tpic(t.a,t.crop)}<span class=b>${t.n>1?`<i>&times;${t.n}</i>`:''}${t.e?'<i class=e>edited</i>':''}${t.c?`<i>${t.c} cop${t.c>1?'ies':'y'}</i>`:''}</span><button class=st title="Star: keep this photo" onclick="event.stopPropagation();starTile(${t.s})">&#9733;</button></div>`};
+  const next=()=>{const h=T.slice(at,at+120).map((t,k)=>(big&&at+k==big?'<span style="flex-basis:100%"></span>':'')+tile(t,at+k)).join('');at+=120;return h};
+  const frames=T.reduce((a,t)=>a+t.n,0),b=(k,v,txt)=>`<button ${localStorage[k]==v||(!localStorage[k]&&(v=='time'||v=='m'))?'class=p':''} onclick="localStorage.${k}='${v}';drawCollage()">${txt}</button>`;
+  $('#main').innerHTML=`<h1>${esc(S.title)}</h1><p class=sub>${many(T.length,'stack')} standing for ${many(frames,'photo')}${ne?' (stacks with an edited photo are left out)':''}. Each picture is the best frame of its stack. Click it to see the whole stack; click the star to keep that photo.</p>${selHead()}
+  <div class=row>${b('selOrder','time','In the order taken')}${b('selOrder','best','Best first')}<span style="width:14px"></span>${b('selSize','s','Small')}${b('selSize','m','Medium')}${b('selSize','l','Large')}
+  <label><input type=checkbox ${ne?'checked':''} onchange="localStorage.selNotEd=this.checked?'1':'0';drawCollage()" style="min-width:0"> hide stacks that already have an edited photo</label></div>
+  <div class=j id=grid>${next()}</div>${T.length?'':'<p class=sub>Nothing here.</p>'}`;
+  more=at>=T.length?null:()=>{$('#grid').insertAdjacentHTML('beforeend',next());if(at>=T.length)more=null};fillMore()}
+function touch(t){const el=document.querySelector(`.t[data-s="${t.s}"]`);if(!el)return;el.classList.toggle('on',!!t.star);
+  el.style.backgroundImage=`url('${t.crop}')`;el.querySelector('img')?.remove();el.insertAdjacentHTML('afterbegin',tpic(t.a,t.crop))}
+async function starTile(s){const t=S.by[s],r=await api('/api/star',{asset:t.star||t.a,on:!t.star});
+  say(r.star?'Starred':'Star removed');showStars(r);if(t.stars>1)return collage(S.h);
+  t.star=r.star;t.stars=r.star?1:0;touch(t);if(r.star&&t.n>1)openStack(s)}
+async function openStack(s){const d=await api('/api/select?stack='+s);S.open=s;S.frames=d.frames;drawStack()}
+function closeStack(){$('#stk').hidden=true;$('#stk').innerHTML='';S.open=null}
+addEventListener('keydown',e=>{if(e.key=='Escape'&&S.open!==null)closeStack()});
+function drawStack(){const F=S.frames;$('#stk').hidden=false;
+  $('#stk').innerHTML=`<div class=pn onclick="event.stopPropagation()"><div class=row><b>${F.length>1?F.length+' similar frames':'One frame'}</b><span class=sub style="margin:0;flex:1">${F.length>1?'Best first. ':''}Click a photo to give it the star${F.length>1?'; a stack holds one star, so it moves':''}. Click the starred photo to take the star away.</span><button onclick="closeStack()">Close (Esc)</button></div>
+  <div class="g f">${F.map((f,i)=>`<div class="c${f.star?' on':''}" onclick="starFrame(${i})">${pic(f.a,f.crop)}<div><a href="/photo?id=${enc(f.a)}" target=_blank onclick="event.stopPropagation()">view</a><a href="/orig?id=${enc(f.a)}" title="Download this one file (${esc(f.name)})" onclick="event.stopPropagation()" style="margin-right:8px">download</a>${f.star?'<b class=w>&#9733; starred</b> · ':''}${i+1} · ${esc(f.t.slice(11)||f.name)}${f.e?' · <span class=e>edited</span>':''}${f.copies.map((c,k)=>` · <a href="/photo?id=${enc(c)}" target=_blank title="${esc(c.split('/').pop())}" onclick="event.stopPropagation()" style="float:none">copy ${k+1}</a>`).join('')}</div></div>`).join('')}</div></div>`}
+async function starFrame(i){const f=S.frames[i],r=await api('/api/star',{asset:f.a,on:!f.star});
+  S.frames.forEach(x=>x.star=false);f.star=!!r.star;const t=S.by[S.open];
+  if(t){t.star=r.star;t.stars=r.star?1:0;if(r.star){t.a=f.a;t.crop=f.crop}touch(t)}
+  say(r.star?'Starred':'Star removed');showStars(r);drawStack()}
+async function downloadStars(){const r=await api('/api/star-batch',{download:true});
+  say(`Selection ${r.id}: the download of ${r.n} photos has started and the stars are reset. It can be fetched again under Earlier selections.`);
+  location.href='/batch.zip?id='+r.id;setTimeout(render,800)}
+async function clearStars(){if(!confirm('Take all stars away? They are kept as a set under Earlier selections, so this can be taken back.'))return;
+  const r=await api('/api/star-batch',{download:false});say(`${r.n} stars put aside as selection ${r.id}`);render()}
+async function pastView(){const B=await api('/api/batches');
+  $('#main').innerHTML=`<h1>Earlier selections</h1><p class=sub>Each time the stars are downloaded or cleared, they are kept here as a set. A set can be downloaded again, or its photos starred again.</p>${selHead()}`+
+  (B.length?B.map(b=>`<div class=row><b>Selection ${b.id}</b><span class=sub style="margin:0">${esc(b.at)} · ${b.n} photos · ${b.downloaded?'downloaded':'put aside, not downloaded'}</span><button onclick="location.href='/batch.zip?id=${b.id}'">Download${b.downloaded?' again':''}</button><button onclick="restoreStars(${b.id})">Star these again</button></div>`).join(''):'<p class=sub>None yet.</p>')}
+async function restoreStars(id){const r=await api('/api/star-restore',{id});say(`${r.n} photos starred again`);starBar()}
 function fillMore(){let n=0;while(more&&n++<200&&innerHeight+scrollY>document.documentElement.scrollHeight-2500)more()}
 addEventListener('scroll',fillMore,{passive:true});addEventListener('resize',fillMore);
 // After a change only the photos concerned are touched on the page; the group is not fetched and drawn again.
@@ -224,14 +309,17 @@ def edited_name(name: str) -> bool:
     return bool(_REWORKED.search(name)) or not _CAMERA.match(name)
 
 
-def serve(args, db_open, recluster, hidden: str, render=None):
+def serve(args, db_open, recluster, hidden: str, render=None, raw_ext=frozenset()):
     work: Path = args.work
     crops_dir = (work / "crops").resolve()
     folder = Path(args.folder).expanduser().resolve() if args.folder else None
     lock = threading.Lock()
     # The index layout is checked once, at start. Doing it on every request needed the
     # write lock each time, so the page froze whenever a scan or analysis held it.
-    db_open(work).close()
+    import dogselect
+    first = db_open(work)
+    dogselect.prepare_db(first)
+    first.close()
 
     def db():
         import sqlite3
@@ -295,6 +383,8 @@ def serve(args, db_open, recluster, hidden: str, render=None):
                 known.update(at=_time.time(), names=names, centres=C)
             return known["names"], known["centres"]
 
+    chooser = dogselect.Select(work, folder, crop_url, render, raw_ext, hidden)
+
     class H(BaseHTTPRequestHandler):
         def log_message(self, format, *args):
             pass
@@ -307,11 +397,15 @@ def serve(args, db_open, recluster, hidden: str, render=None):
                 self.send(403, "open this page by its address or add --allow-host <name>", "text/plain")
             return not ok
 
-        def send(self, code, body, ctype="application/json"):
+        def send(self, code, body, ctype="application/json", keep=False):
             if not isinstance(body, bytes):
+                if isinstance(body, str) and code >= 400 and ctype == "application/json":
+                    ctype = "text/plain"
                 body = (body if isinstance(body, str) else json.dumps(body)).encode()
             self.send_response(code)
             self.send_header("Content-Type", ctype)
+            if keep:
+                self.send_header("Cache-Control", "private, max-age=86400")
             self.send_header("Content-Length", str(len(body)))
             self.end_headers()
             try:
@@ -364,6 +458,30 @@ def serve(args, db_open, recluster, hidden: str, render=None):
                     except (BrokenPipeError, ConnectionResetError):
                         pass
                     return
+                if u.path == "/thumb":
+                    data = chooser.thumb(con, q.get("id", [""])[0])
+                    if not data:
+                        return self.send(404, "not found", "text/plain")
+                    return self.send(200, data, "image/jpeg", keep=True)
+                if u.path == "/batch.zip" and folder:
+                    # the original files of one set of stars; only reads
+                    batch = int(q.get("id", ["0"])[0] or 0)
+                    files = chooser.batch_files(con, batch)
+                    con.close()
+                    if not files:
+                        return self.send(404, "this selection is empty, or the photo folder is not attached", "text/plain")
+                    self.send_response(200)
+                    self.send_header("Content-Type", "application/zip")
+                    self.send_header("Content-Disposition", f'attachment; filename="dog-photos-{batch}.zip"')
+                    self.end_headers()
+                    try:
+                        dogselect.write_zip(self.wfile, files)
+                    except (BrokenPipeError, ConnectionResetError):
+                        pass  # stopped by the browser: the selection is still there to fetch again
+                    return
+                got = chooser.get(u.path, q, con)
+                if got:
+                    return self.send(*got)
                 if u.path == "/api/groups":
                     groups: dict[str, dict] = {}
                     for r in con.execute(
@@ -515,6 +633,13 @@ def serve(args, db_open, recluster, hidden: str, render=None):
                         return self.send(200, {"undone": h["what"], "changed": len(items)})
                     finally:
                         con.close()
+            if self.path in ("/api/star", "/api/star-batch", "/api/star-restore"):
+                with lock:
+                    con = db()
+                    try:
+                        return self.send(*chooser.post(self.path, body, con))
+                    finally:
+                        con.close()
             if self.path not in ("/api/assign", "/api/reset", "/api/notdog"):
                 return self.send(404, "not found", "text/plain")
             with lock:
@@ -604,7 +729,7 @@ def serve(args, db_open, recluster, hidden: str, render=None):
     import sys
     import time
     here = Path(__file__).resolve().parent
-    watched = [here / "dogweb.py", here / "dogindex.py"]
+    watched = [here / "dogweb.py", here / "dogindex.py", here / "dogselect.py"]
     stamp = lambda: max(f.stat().st_mtime for f in watched)
     version[0] = str(stamp())
 

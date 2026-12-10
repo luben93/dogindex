@@ -31,6 +31,9 @@ first use; do not create virtual environments or install packages yourself.
 | 4 | `./dog.sh page` | Starts the review page and keeps running. Give the person the address it prints. |
 | 5 | `./dog.sh all` | Later: the remaining files, including RAW. Can take many hours. |
 
+- `./dog.sh stack` prepares the **Select** view (choosing photos, stars, download). It
+  takes about a minute, reads no photos, and is safe to repeat. Run it after `cluster`
+  when the person wants to choose photos. Stars are kept across runs.
 - Start `page` and `all` as background jobs; `page` never exits on its own.
 - Every step can be stopped and started again. Finished photos are not redone, so never
   delete anything to "start clean".
@@ -39,6 +42,10 @@ first use; do not create virtual environments or install packages yourself.
 - `./dog.sh` with no argument lists all steps.
 
 ## What the person does on the page
+
+Under **Select** they open a shoot or a dog, star the photos to keep and press Download
+all, which gives them one zip of the original files and resets the stars. Past sets are
+under Earlier selections; never delete them from the index.
 
 They name groups, merge groups that are the same dog, mark photos that are not that dog,
 and press Re-learn. Photos the tool is unsure about are shown first with the reason.

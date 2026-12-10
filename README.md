@@ -103,11 +103,35 @@ Things you will probably want to change:
 | `faces` | CLIP scores whether the face is visible and filters out crops that are not really a dog. |
 | `dates` | Reads the capture date and whether a JPG came from an editor. |
 | `cluster` | Learns from folder hints and hand names (LDA), groups the rest (HDBSCAN), then checks its own work: coat colour, same-photo rule, nearest named neighbours, birth dates. |
+| `stack` | Folds look-alike frames into stacks for the Select page. A minute; reads no photos. |
 | `xmp` | Optional, off by default: dog names as keywords in `.xmp` files next to the photos. |
 | `serve` | The review page (`dogweb.py`). "Re-learn" on the page runs `cluster` again with your corrections. |
 
 `evalset.py` builds a test library with known answers from the DogFaceNet dataset, to
 measure the grouping when changing the algorithm.
+
+## Choosing photos
+
+The **Select** button on the page is for picking the photos worth keeping.
+
+1. Run `./dog.sh stack` once (and again after new photos; `./dog.sh nightly` does it).
+   It folds frames that look alike into one **stack**: a burst, the same pose a moment
+   later, and copies of the same shot such as an exported JPG next to its original. It
+   uses what the index already knows and takes about a minute.
+2. On the page, press **Select** and open a shoot (a folder on one day) or a dog. Each
+   picture stands for a whole stack and shows how many frames it holds, and whether one
+   of them was already edited.
+3. Click a picture to see every frame of the stack, best first. Click the star to keep
+   a photo. A stack holds one star: giving it to another frame moves it.
+4. **Download all** fetches the original files of everything starred as one zip, RAW
+   files included, with their folders. The stars are then reset; the set stays under
+   **Earlier selections**, where it can be downloaded again or starred again.
+
+Nothing here changes the photo folder. The whole-photo previews are made the first time
+a shoot is opened, so the first visit is slower than the next.
+
+With `WRITE_XMP=on` (next section), photos that were starred and downloaded also get a
+five-star rating in their `.xmp` file.
 
 ## Dog names in other photo programs (off by default)
 
