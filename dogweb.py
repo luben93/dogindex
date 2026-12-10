@@ -45,13 +45,14 @@ h3{font-size:14px;margin:18px 0 8px;color:#c9d3df;border-top:1px solid #2d3644;p
 .t{position:relative;flex:1 1 auto;max-width:100%;background:#0e1014;border-radius:5px;overflow:hidden;cursor:pointer;outline:3px solid transparent}
 .t img{height:100%;min-width:100%;object-fit:cover;display:block;opacity:0;transition:opacity .2s}.t img.in{opacity:1}.t.on,.c.on{outline-color:#f5c542}
 .t .b{position:absolute;left:6px;bottom:6px;display:flex;gap:4px;font-size:12px}.t .b i{font-style:normal;background:#000b;border-radius:3px;padding:1px 6px}.t .b i.e{background:#6fc3ff}
+.t .cap{position:absolute;left:0;right:0;bottom:0;padding:22px 8px 6px;background:linear-gradient(transparent,#000d);font-size:12px;color:#c9d3df;line-height:1.5}
 .t .st{position:absolute;top:5px;right:5px;background:#000a;border:0;color:#fff;font-size:20px;line-height:1;padding:4px 8px}.t.on .st{color:#f5c542}
 #stk{position:fixed;inset:0;background:#000d;z-index:6;overflow:auto;padding:24px}.pn{background:#1d2128;border-radius:8px;padding:16px}
 .g.f{grid-template-columns:repeat(auto-fill,minmax(300px,1fr))}.g.f .c img{height:330px}label{color:#9aa8b8}
 </style>
 <header><a onclick="go('')">Dog index</a><span id=stat></span>
 <span id=msg style="flex:0 1 auto"></span>
-<span id=modes style="flex:0 0 auto;display:flex;gap:4px"><button data-m=dogs onclick="location.hash=''" title="All dogs: browse, name, merge and tidy the groups">Dogs</button>
+<span id=modes style="flex:0 0 auto;display:flex;gap:4px"><button data-m=dogs onclick="location.hash=''" title="All dogs: browse, name, merge and tidy the groups">Overview</button>
 <button data-m=decide onclick="location.hash='decide'" title="One screen of photos at a time: say which dog it is, or skip">Decide</button>
 <button data-m=select onclick="location.hash='select'" title="Choose photos: look-alike frames are folded into stacks, star the ones to keep and download them">Select</button></span>
 <button id=restore hidden onclick="restoreRelearn()"></button>
@@ -120,7 +121,10 @@ async function render(){
   if(!cur){
     const k=localStorage.dogKind||'all';
     $('#stat').innerHTML=esc($('#stat').textContent)+(k!='all'?` · <span class=w>file filter on inside groups: ${k=='jpg'?'JPG only':k=='raw'?'RAW only':'edited JPG only'}</span> <button class=s onclick="localStorage.dogKind='all';render()">turn off</button>`:'');
-    $('#main').innerHTML='<div class=g>'+groups.map(g=>`<div class=c onclick="go(${esc(JSON.stringify(g.label))})"><img loading=lazy src="${g.cover}"><div><b>${esc(g.label)}</b> · ${g.count} photos${g.suspects?` · <span class=w>${g.suspects} to check</span>`:''}${g.like?`<br>looks like <b>${esc(g.like)}</b> (${g.share}%) <button class=s onclick='event.stopPropagation();mergeInto(${esc(JSON.stringify(g.label))},${esc(JSON.stringify(g.like))},${g.count})'>merge</button><button class=s title="Not ${esc(g.like)}: drop this suggestion and teach the tool the difference" onclick='event.stopPropagation();notDog(${esc(JSON.stringify(g.label))},${esc(JSON.stringify(g.like))},${g.count})'>✕</button>`:''}</div></div>`).join('')+'</div>';
+    // a collage: every dog as one picture in rows that fill the width; named dogs get the taller rows
+    const card=(g,k)=>`${k&&groups[k-1].named&&!g.named?'<span style="flex-basis:100%"></span>':''}<div class=t style="height:${g.named?250:170}px;min-width:${g.named?150:100}px" onclick="go(${esc(JSON.stringify(g.label))})"><img class=in loading=lazy src="${g.cover}"><span class=cap><b>${esc(g.label)}</b> · ${g.count} photos${g.suspects?` · <span class=w>${g.suspects} to check</span>`:''}${g.like?`<br>looks like <b>${esc(g.like)}</b> (${g.share}%) <button class=s onclick='event.stopPropagation();mergeInto(${esc(JSON.stringify(g.label))},${esc(JSON.stringify(g.like))},${g.count})'>merge</button><button class=s title="Not ${esc(g.like)}: drop this suggestion and teach the tool the difference" onclick='event.stopPropagation();notDog(${esc(JSON.stringify(g.label))},${esc(JSON.stringify(g.like))},${g.count})'>✕</button>`:''}</span></div>`;
+    let at=0;const next=()=>{const h=groups.slice(at,at+300).map((g,k)=>card(g,at+k)).join('');at+=300;return h};
+    $('#main').innerHTML='<div class=j id=grid>'+next()+'</div>';more=at>=groups.length?null:()=>{$('#grid').insertAdjacentHTML('beforeend',next());if(at>=groups.length)more=null};fillMore();
     return}
   crops=await api('/api/group?label='+encodeURIComponent(cur));
   const total=crops.length,kind=localStorage.dogKind||'all',isJpg=c=>/\.jpe?g$/i.test(c.name);
@@ -202,11 +206,11 @@ async function selectView(){
   S.items=d.items;
   $('#main').innerHTML=`<h1>Select photos</h1><p class=sub>Frames that look alike (a burst, the same pose a moment later, copies of one shot) are folded into a stack, so there is far less to look through. Open a ${by=='dog'?'dog':'shoot'}, star the photos to keep, then download them all at once.</p>${selHead()}
   <div class=row><button ${by=='shoot'?'class=p':''} onclick="localStorage.selBy='shoot';render()">By shoot</button><button ${by=='dog'?'class=p':''} onclick="localStorage.selBy='dog';render()">By dog</button>
-  <input id=selq placeholder="filter by ${by=='dog'?'name':'folder or date'}" oninput="drawItems()"><label><input type=checkbox id=selne onchange="drawItems()" style="min-width:0"> only where something is not edited yet</label></div><div class=g id=grid></div>`;
+  <input id=selq placeholder="filter by ${by=='dog'?'name':'folder or date'}" oninput="drawItems()"><label><input type=checkbox id=selne onchange="drawItems()" style="min-width:0"> only where something is not edited yet</label></div><div class=j id=grid></div>`;
   drawItems()}
 function drawItems(){const f=$('#selq').value.toLowerCase(),ne=$('#selne').checked,kind=(localStorage.selBy||'shoot')=='dog'?'d':'s';
   const L=S.items.filter(g=>(!f||(g.name+' '+g.day).toLowerCase().includes(f))&&(!ne||g.edited<g.stacks));let at=0;
-  const card=g=>`<div class=c title="${esc(g.name)}" onclick="location.hash='select/${kind}='+enc(${esc(JSON.stringify(g.key))})"><img loading=lazy src="${g.crop}"><div><b>${esc(g.name.split('/').slice(-2).join(' / '))}</b>${g.day?' · '+esc(g.day):''}<br>${many(g.stacks,'stack')} · ${many(g.photos,'photo')}${g.edited?` · <span class=e>${g.edited} edited</span>`:''}${g.stars?` · <span class=w>&#9733; ${g.stars}</span>`:''}</div></div>`;
+  const card=g=>`<div class=t style="height:210px;min-width:130px" title="${esc(g.name)}" onclick="location.hash='select/${kind}='+enc(${esc(JSON.stringify(g.key))})"><img class=in loading=lazy src="${g.crop}"><span class=cap><b>${esc(g.name.split('/').slice(-2).join(' / '))}</b>${g.day?' · '+esc(g.day):''}<br>${many(g.stacks,'stack')} · ${many(g.photos,'photo')}${g.edited?` · <span class=e>${g.edited} edited</span>`:''}${g.stars?` · <span class=w>&#9733; ${g.stars}</span>`:''}</span></div>`;
   const next=()=>{const h=L.slice(at,at+300).map(card).join('');at+=300;return h};
   $('#grid').innerHTML=next()||'<p class=sub>Nothing matches.</p>';more=()=>{$('#grid').insertAdjacentHTML('beforeend',next());if(at>=L.length)more=null};fillMore()}
 async function collage(h){
