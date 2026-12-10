@@ -300,6 +300,7 @@ class Select:
         self.gate = threading.Semaphore(4)      # at most four photos fetched at a time
         self.cache: dict = {}
         self.sizes: dict = {}
+        self.shapes: dict = {}
         self.cache_lock = threading.Lock()
 
     # ---- helpers
@@ -346,12 +347,28 @@ class Select:
                 got = self.cache[key] = (time.time(), make())
             return got[1]
 
+    def thumb_path(self, ref: str):
+        h = hashlib.sha1(ref.encode()).hexdigest()
+        return self.thumbs / h[:2] / (h + ".jpg")
+
+    def shape(self, ref: str):
+        """Width / height of a photo whose small picture has been made already. Knowing
+        it lets the page lay a row out before the pictures arrive."""
+        if ref not in self.shapes:
+            try:
+                from PIL import Image
+
+                with Image.open(self.thumb_path(ref)) as im:
+                    self.shapes[ref] = round(im.width / im.height, 3)
+            except Exception:
+                return None
+        return self.shapes[ref]
+
     def thumb(self, con, ref: str):
         """A small JPEG of the whole photo, made the first time it is asked for."""
         if not con.execute("SELECT 1 FROM assets WHERE id=? AND source='folder'", (ref,)).fetchone():
             return None
-        h = hashlib.sha1(ref.encode()).hexdigest()
-        p = self.thumbs / h[:2] / (h + ".jpg")
+        p = self.thumb_path(ref)
         if p.is_file():
             return p.read_bytes()
         if not self.render:
@@ -364,7 +381,7 @@ class Select:
             except Exception:
                 return None
         p.parent.mkdir(parents=True, exist_ok=True)
-        tmp = p.with_name(f"{h}.{threading.get_ident()}.tmp")
+        tmp = p.with_name(f"{p.stem}.{threading.get_ident()}.tmp")
         tmp.write_bytes(data)
         os.replace(tmp, p)
         return data
@@ -456,6 +473,7 @@ class Select:
         crops = self.crops_for(con, [t["a"] for t in out])
         for t in out:
             t["crop"] = crops.get(t["a"], "")
+            t["r"] = self.shape(t["a"])
         out.sort(key=lambda t: (t["t"] == "", t["t"], t["s"]))
         return out
 
