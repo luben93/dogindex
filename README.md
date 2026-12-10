@@ -104,6 +104,7 @@ Things you will probably want to change:
 | `dates` | Reads the capture date and whether a JPG came from an editor. |
 | `cluster` | Learns from folder hints and hand names (LDA), groups the rest (HDBSCAN), then checks its own work: coat colour, same-photo rule, nearest named neighbours, birth dates. |
 | `stack` | Folds look-alike frames into stacks for the Select page. A minute; reads no photos. |
+| `quality` | Optional: measures face focus, light and background for the Select page. Hours; resumable. |
 | `xmp` | Optional, off by default: dog names as keywords in `.xmp` files next to the photos. |
 | `serve` | The review page (`dogweb.py`). "Re-learn" on the page runs `cluster` again with your corrections. |
 
@@ -126,6 +127,14 @@ The **Select** button on the page is for picking the photos worth keeping.
 4. **Download all** fetches the original files of everything starred as one zip, RAW
    files included, with their folders. The stars are then reset; the set stays under
    **Earlier selections**, where it can be downloaded again or starred again.
+
+5. Optional, and slow: `./dog.sh quality` opens the frames worth choosing between and
+   measures what makes a photo of a dog good: is the face in focus and well lit, and
+   does the background stay out of the way. Stacks are then ordered by that, and "Best
+   first" uses it. It learns its weights from the photos you edited before and the ones
+   you star, and reports how often it would have put your earlier choice first. It reads
+   the photos again (hours for a big library) and can be stopped and started. It
+   downloads one more model (about 600 MB) the first time.
 
 Nothing here changes the photo folder. The whole-photo previews are made the first time
 a shoot is opened, so the first visit is slower than the next.
@@ -197,7 +206,8 @@ contains folder names and thumbnails of your photos.
 ## Third-party models
 
 Downloaded at first run, each under its own licence; check them before reusing this:
-Ultralytics YOLO11 (AGPL-3.0), DINOv2 (Apache-2.0), OpenAI CLIP (MIT).
+Ultralytics YOLO11 (AGPL-3.0), DINOv2 (Apache-2.0), OpenAI CLIP (MIT), and for the optional
+`quality` step Google OWLv2 (Apache-2.0).
 
 ## Licence
 

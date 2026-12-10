@@ -34,6 +34,9 @@ first use; do not create virtual environments or install packages yourself.
 - `./dog.sh stack` prepares the **Select** view (choosing photos, stars, download). It
   takes about a minute, reads no photos, and is safe to repeat. Run it after `cluster`
   when the person wants to choose photos. Stars are kept across runs.
+- `./dog.sh quality` improves the order inside stacks. It reads the photos again and
+  takes hours for a big library: say so first, run it in the background, and not at the
+  same time as `all`. It can be stopped and started; finished frames are not redone.
 - Start `page` and `all` as background jobs; `page` never exits on its own.
 - Every step can be stopped and started again. Finished photos are not redone, so never
   delete anything to "start clean".

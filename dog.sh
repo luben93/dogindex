@@ -12,6 +12,8 @@
 #   ./dog.sh dates     read the capture date of every dog photo, for the per-day view
 #   ./dog.sh cluster   group the dogs (same as "Re-learn" on the page)
 #   ./dog.sh stack     fold look-alike frames into stacks for the Select page (a minute; reads no photos)
+#   ./dog.sh quality   score the frames for the Select page: face focus, light, background.
+#                      Reads the photos again: hours for a big library, can be stopped and resumed
 #   ./dog.sh xmp       dog names as keywords in .xmp files next to the photos, for other photo
 #                      programs. Shows the plan; writes only when WRITE_XMP=on in config.env
 #   ./dog.sh nightly   pick up new photos end to end: list, analyse, dates, regroup, stack (+ xmp if on)
@@ -55,10 +57,11 @@ case "${1:-}" in
   dates)   run dates --io-threads "${IO_THREADS:-12}" ;;
   cluster) run cluster ;;
   stack)   run stack ;;
+  quality) run quality --io-threads "${IO_THREADS:-12}" ;;
   xmp)     xmp ;;
   nightly)
     [ -z "${PHOTOS_REMOTE:-}" ] || "$0" mount
     run scan && analyze && run faces && run dates --io-threads "${IO_THREADS:-12}" \
       && run cluster && run stack && { [ "${WRITE_XMP:-off}" != on ] || xmp; } ;;
-  *) sed -n '2,17p' "$0" ;;
+  *) sed -n '2,19p' "$0" ;;
 esac

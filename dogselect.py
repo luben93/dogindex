@@ -237,6 +237,305 @@ def cmd_stack(args, db_open, edited_name, raw_ext=frozenset()):
               "(run the dates step to improve this)")
     held = sum(1 for v in members.values() if any(edited_any[i] for i in v))
     print(f"stack: {held} stacks hold a frame that was edited")
+    if con.execute("SELECT 1 FROM sqlite_master WHERE name='photo_quality'").fetchone():
+        fit(con)      # frames measured earlier keep their score
+
+
+# ---------------------------------------------------------------- how good is a frame
+QUALITY = """
+CREATE TABLE IF NOT EXISTS photo_quality(
+  asset_id TEXT PRIMARY KEY, head_ok INTEGER, hx1 REAL, hy1 REAL, hx2 REAL, hy2 REAL,
+  face_sharp REAL, face_focus REAL, face_light REAL, face_clip REAL, face_vs_frame REAL,
+  bg_sharp REAL, bg_busy REAL, bg_bright REAL, w INTEGER, h INTEGER);
+"""
+FEATURES = ("face_sharp", "face_focus", "face_light", "face_clip", "face_vs_frame", "bg_sharp", "bg_busy", "bg_bright")
+
+
+def wanted(con) -> list:
+    """The frames worth opening, most useful first: every frame of a stack somebody
+    already picked from (that is what the score learns from), every frame of a small
+    stack, and for a big stack the old favourites plus frames spread across it, so that
+    the new score is not limited to what the old one liked."""
+    stacks = defaultdict(list)
+    for r in con.execute("SELECT asset_id, stack_id, pos, edited_any, day FROM photo WHERE same_as IS NULL"):
+        stacks[r["stack_id"]].append(r)
+    starred = {r[0] for r in con.execute("SELECT asset_id FROM stars UNION SELECT asset_id FROM star_batch_items")}
+    first, rest = [], []
+    for frames in stacks.values():
+        frames.sort(key=lambda r: r["pos"])
+        if any(r["edited_any"] or r["asset_id"] in starred for r in frames):
+            first += frames
+        elif len(frames) <= 8:
+            rest += frames
+        else:
+            spread = [frames[5 + k * (len(frames) - 6) // 7] for k in range(8)]
+            rest += frames[:5] + [r for r in dict.fromkeys(spread)]
+    rest.sort(key=lambda r: r["day"] or "", reverse=True)     # newest shoots first
+    return [r["asset_id"] for r in first + rest]
+
+
+def measure_frame(gray, lap, dog, others, head, _=None) -> dict:
+    """Numbers for one frame. `gray` and its Laplacian are the whole preview; the boxes
+    are in pixels: the dog, every dog, and the head."""
+    H, W = gray.shape
+    x1, y1, x2, y2 = head
+    face, face_lap = gray[y1:y2, x1:x2], lap[y1:y2, x1:x2]
+    t = 16
+    hh, ww = H - H % t, W - W % t
+    tiles = lap[:hh, :ww].reshape(hh // t, t, ww // t, t).var(axis=(1, 3))
+    sharpest = float(np.percentile(tiles, 99)) + 1e-6
+    fh, fw = face_lap.shape[0] - face_lap.shape[0] % t, face_lap.shape[1] - face_lap.shape[1] % t
+    if fh >= t and fw >= t:
+        face_sharp = float(np.percentile(face_lap[:fh, :fw].reshape(fh // t, t, fw // t, t).var(axis=(1, 3)), 90))
+    else:
+        face_sharp = float(face_lap.var()) if face_lap.size else 0.0
+    # background: everything outside every dog box
+    mask = np.ones((H, W), bool)
+    for bx1, by1, bx2, by2 in others:
+        mask[by1:by2, bx1:bx2] = False
+    tmask = mask[:hh, :ww].reshape(hh // t, t, ww // t, t).all(axis=(1, 3))
+    bg_tiles = tiles[tmask]
+    bg = gray[mask]
+    level = float(face.mean()) if face.size else 0.0
+    return dict(
+        face_sharp=float(np.log1p(face_sharp)),
+        face_focus=min(1.0, face_sharp / sharpest),
+        face_light=level / 255,
+        face_clip=float(((face > 250) | (face < 6)).mean()) if face.size else 1.0,
+        face_vs_frame=level / (float(gray.mean()) + 1e-6),
+        bg_sharp=float(np.log1p(np.percentile(bg_tiles, 90))) if bg_tiles.size else 0.0,
+        bg_busy=float((bg_tiles > 0.25 * sharpest).mean()) if bg_tiles.size else 0.0,
+        bg_bright=float((bg > min(250.0, level + 60)).mean()) if bg.size else 0.0)
+
+
+def cmd_quality(args, db_open, load, prepare, models):
+    """Open the frames worth choosing between and measure what makes a photo of a dog
+    good: is the face in focus and well lit, and does the background stay out of the way.
+    Reads the photos, so it takes hours for a big library; it can be stopped and started."""
+    import io
+    from concurrent.futures import ThreadPoolExecutor
+
+    import cv2
+    import torch
+    from transformers import Owlv2ForObjectDetection, Owlv2Processor
+
+    con = db_open(args.work)
+    prepare_db(con)
+    con.executescript(QUALITY)
+    if not con.execute("SELECT 1 FROM photo LIMIT 1").fetchone():
+        raise SystemExit("quality: run the stack step first")
+    done = {r[0] for r in con.execute("SELECT asset_id FROM photo_quality")}
+    todo = [a for a in wanted(con) if a not in done]
+    if args.limit:
+        todo = todo[:args.limit]
+    print(f"quality: {len(todo)} frames to measure ({len(done)} done before)", flush=True)
+    if not todo:
+        return fit(con)
+    dev = "cuda" if torch.cuda.is_available() else "cpu"
+    name = "google/owlv2-base-patch16-ensemble"
+    proc = Owlv2Processor.from_pretrained(name, cache_dir=models)
+    model = Owlv2ForObjectDetection.from_pretrained(name, cache_dir=models).to(dev).eval()
+    if dev == "cuda":
+        model = model.half()
+    words = [["a dog's head"]]
+    thumbs = Select(args.work, None, None, None, frozenset(), "")
+
+    def opened(ref):
+        try:
+            img = prepare(load(ref))
+        except Exception as e:
+            return ref, None, str(e)[:80]
+        p = thumbs.thumb_path(ref)
+        if not p.is_file():           # the small picture the Select page shows
+            small = img.copy()
+            small.thumbnail((640, 640))
+            p.parent.mkdir(parents=True, exist_ok=True)
+            buf = io.BytesIO()
+            small.save(buf, "JPEG", quality=85)
+            tmp = p.with_name(p.stem + ".q.tmp")
+            tmp.write_bytes(buf.getvalue())
+            os.replace(tmp, p)
+        return ref, img, None
+
+    t0, n, bad = time.time(), 0, 0
+    step = 4
+    with ThreadPoolExecutor(args.io_threads) as pool:
+        for at in range(0, len(todo), 64):
+            got = [g for g in pool.map(opened, todo[at:at + 64])]
+            ready = []
+            for ref, img, err in got:
+                boxes = con.execute("SELECT x1, y1, x2, y2 FROM dogs WHERE asset_id=?", (ref,)).fetchall()
+                if img is None or not boxes:
+                    bad += 1
+                    con.execute("INSERT OR REPLACE INTO photo_quality(asset_id, head_ok) VALUES(?, -1)", (ref,))
+                    continue
+                W, H = img.size
+                # boxes are stored as fractions of the picture, or in pixels of the preview
+                rel = max(max(b) for b in boxes) <= 1.5
+                px = [tuple(int(round(v * (s if rel else 1))) for v, s in zip(b, (W, H, W, H))) for b in boxes]
+                px = [(max(0, a), max(0, b), min(W, c), min(H, d)) for a, b, c, d in px]
+                dog = max(px, key=lambda b: (b[2] - b[0]) * (b[3] - b[1]))
+                if dog[2] - dog[0] < 16 or dog[3] - dog[1] < 16:
+                    bad += 1
+                    con.execute("INSERT OR REPLACE INTO photo_quality(asset_id, head_ok) VALUES(?, -1)", (ref,))
+                    continue
+                ready.append((ref, img, dog, px))
+            for k in range(0, len(ready), step):
+                part = ready[k:k + step]
+                crops = [img.crop(dog) for _, img, dog, _ in part]
+                small = []
+                for c in crops:
+                    c = c.copy()
+                    c.thumbnail((480, 480))
+                    small.append(c)
+                inp = proc(text=words * len(small), images=small, return_tensors="pt").to(dev)
+                if dev == "cuda":
+                    inp["pixel_values"] = inp["pixel_values"].half()
+                with torch.no_grad():
+                    out = model(**inp)
+                # the picture is padded to a square before it is looked at
+                sizes = torch.tensor([(max(c.size), max(c.size)) for c in small])
+                found = proc.post_process_grounded_object_detection(
+                    outputs=out, target_sizes=sizes, threshold=0.05, text_labels=words * len(small))
+                for (ref, img, dog, px), crop, sm, res in zip(part, crops, small, found):
+                    gray = np.asarray(img.convert("L"), dtype=np.float32)
+                    lap = cv2.Laplacian(gray, cv2.CV_32F)
+                    dw, dh = dog[2] - dog[0], dog[3] - dog[1]
+                    head, ok = None, 0
+                    if len(res["scores"]):
+                        b = int(res["scores"].argmax())
+                        f = crop.size[0] / sm.size[0]
+                        hx1, hy1, hx2, hy2 = (float(v) * f for v in res["boxes"][b])
+                        hx1, hy1, hx2, hy2 = max(0, hx1), max(0, hy1), min(dw, hx2), min(dh, hy2)
+                        share = (hx2 - hx1) * (hy2 - hy1) / (dw * dh)
+                        if 0.01 <= share <= 0.65 and hx2 - hx1 >= 12 and hy2 - hy1 >= 12:
+                            head, ok = (int(dog[0] + hx1), int(dog[1] + hy1), int(dog[0] + hx2), int(dog[1] + hy2)), 1
+                    if head is None:
+                        # no believable head: the sharpest third of the upper part of the dog
+                        sw, sh = max(16, dw // 3), max(16, dh // 3)
+                        best, head = -1.0, (dog[0], dog[1], dog[0] + sw, dog[1] + sh)
+                        for yy in range(dog[1], max(dog[1] + 1, dog[1] + int(dh * 0.6) - sh + 1), max(8, sh // 3)):
+                            for xx in range(dog[0], max(dog[0] + 1, dog[2] - sw + 1), max(8, sw // 3)):
+                                v = float(lap[yy:yy + sh, xx:xx + sw].var())
+                                if v > best:
+                                    best, head = v, (xx, yy, xx + sw, yy + sh)
+                    m = measure_frame(gray, lap, dog, px, head, None)
+                    W, H = img.size
+                    con.execute(
+                        "INSERT OR REPLACE INTO photo_quality(asset_id, head_ok, hx1, hy1, hx2, hy2, "
+                        + ", ".join(FEATURES) + ", w, h) VALUES(" + ",".join("?" * (8 + len(FEATURES))) + ")",
+                        (ref, ok, head[0] / W, head[1] / H, head[2] / W, head[3] / H,
+                         *[m[f] for f in FEATURES], W, H))
+                    n += 1
+            con.commit()
+            rate = (at + len(got)) / (time.time() - t0)
+            left = (len(todo) - at - len(got)) / max(rate, 1e-6) / 60
+            print(f"  {at + len(got)}/{len(todo)} frames, {rate:.1f}/s, about {left:.0f} min left", flush=True)
+    print(f"quality: {n} frames measured" + (f", {bad} could not be read" if bad else ""))
+    fit(con)
+
+
+def fit(con):
+    """Turn the measurements into one number per frame and order every stack by it.
+    The weights are learned from the frames people chose before (an original that has an
+    edited copy, or a star) against the frames of the same stack they passed over. Three
+    kinds of evidence go in: the new measures, the measures the index already had, and
+    how the dog in this frame looks compared with the rest of its stack (which is where
+    pose and expression show)."""
+    import zlib
+
+    from sklearn.linear_model import LogisticRegression
+
+    cols = ", ".join("q." + f for f in FEATURES)
+    rows = con.execute(
+        f"SELECT p.asset_id, p.stack_id, p.shoot, p.pos, p.pre, q.head_ok, {cols} FROM photo p"
+        " JOIN photo_quality q ON q.asset_id=p.asset_id WHERE p.same_as IS NULL AND q.head_ok >= 0").fetchall()
+    if len(rows) < 50:
+        print("quality: too few frames measured to score yet")
+        return
+    at = {r["asset_id"]: i for i, r in enumerate(rows)}
+    dim = len(np.frombuffer(con.execute("SELECT emb FROM dogs LIMIT 1").fetchone()[0], np.float32))
+    E = np.zeros((len(rows), dim), np.float32)
+    old = np.zeros((len(rows), 9), np.float32)
+    big = np.zeros(len(rows), np.float32)
+    for r in con.execute(
+            "SELECT asset_id, emb, sharp, img_sharp, area, clipped, offset, coalesce(expo, 0) AS expo,"
+            " coalesce(face, 0.5) AS face, coalesce(junk, 0) AS junk, (x2-x1)*(y2-y1) AS size FROM dogs"):
+        i = at.get(r["asset_id"])
+        if i is None or r["size"] <= big[i]:
+            continue
+        big[i] = r["size"]
+        E[i] = np.frombuffer(r["emb"], np.float32)
+        old[i] = (np.log1p(r["sharp"]), min(1.0, r["sharp"] / (r["img_sharp"] + 1e-6)), r["area"], r["clipped"],
+                  r["offset"], r["expo"], r["face"], r["junk"], rows[i]["head_ok"])
+    chosen = {r[0] for r in con.execute(
+        "SELECT asset_id FROM stars UNION SELECT asset_id FROM star_batch_items"
+        " UNION SELECT DISTINCT same_as FROM photo WHERE same_as IS NOT NULL AND edited_any=1")}
+    y = np.array([r["asset_id"] in chosen for r in rows])
+    stack = np.array([r["stack_id"] for r in rows])
+    order = np.argsort(stack, kind="stable")
+    groups = np.split(order, np.flatnonzero(np.diff(stack[order])) + 1)
+
+    def versus_stack(X):
+        # inside a burst the light and the background are shared: only differences count
+        R = X.copy()
+        for g in groups:
+            R[g] -= X[g].mean(0)
+        return R
+    X = np.array([[r[f] for f in FEATURES] for r in rows], np.float32)
+    plain = np.hstack([X, old, versus_stack(X), versus_stack(old)])
+    plain = (plain - plain.mean(0)) / (plain.std(0) + 1e-6)
+    Z = np.hstack([plain, versus_stack(E) * 5])
+    # learn only where there was a real choice: a stack with a chosen frame and others
+    use = np.zeros(len(rows), bool)
+    for g in groups:
+        if 0 < y[g].sum() < len(g):
+            use[g] = True
+    was = -np.array([r["pos"] for r in rows], np.float32)
+
+    def first(score, k=1):
+        hit = tot = 0
+        for g in groups:
+            if use[g[0]]:
+                tot += 1
+                hit += bool(y[g[np.argsort(-score[g])[:k]]].any())
+        return 100 * hit / max(1, tot)
+    n_choice = int(sum(1 for g in groups if use[g[0]]))
+    if n_choice < 100:
+        print(f"quality: only {n_choice} stacks show an earlier choice; too few to learn from, stacks keep their order")
+        con.commit()
+        return
+    make = lambda: LogisticRegression(C=0.05, class_weight="balanced", max_iter=2000)
+    # judged on shoots the weights have not seen: five rounds, each leaving a fifth out
+    fold = np.array([zlib.crc32(r["shoot"].encode()) % 5 for r in rows])
+    held = np.zeros(len(rows))
+    for f in range(5):
+        if (use & (fold == f)).any() and y[use & (fold != f)].any():
+            held[fold == f] = make().fit(Z[use & (fold != f)], y[use & (fold != f)]).decision_function(Z[fold == f])
+    chance = 100 * float(np.mean([y[g].mean() for g in groups if use[g[0]]]))
+    print(f"quality: {n_choice} stacks show which frame was chosen before. That frame is ranked first by the new "
+          f"score in {first(held):.0f}% (old ranking {first(was):.0f}%, chance {chance:.0f}%), "
+          f"and among the first three in {first(held, 3):.0f}% (old {first(was, 3):.0f}%)")
+    if first(held) < first(was) + 2:
+        print("quality: that is no real gain, so stacks keep their old order")
+        con.commit()
+        return
+    score = make().fit(Z[use], y[use]).decision_function(Z)
+    quality = 1 / (1 + np.exp(-(score - score.mean()) / (score.std() + 1e-6)))
+    con.execute("UPDATE photo SET quality=NULL")
+    con.executemany("UPDATE photo SET quality=? WHERE asset_id=?",
+                    [(float(q), r["asset_id"]) for q, r in zip(quality, rows)])
+    # order of a stack: measured frames by the new score, then the rest as before
+    by = defaultdict(list)
+    for r in con.execute("SELECT asset_id, stack_id, quality, pre FROM photo WHERE same_as IS NULL"):
+        by[r["stack_id"]].append(r)
+    new = []
+    for frames in by.values():
+        frames.sort(key=lambda r: (r["quality"] is None, -(r["quality"] or 0), -r["pre"]))
+        new += [(k, r["asset_id"]) for k, r in enumerate(frames)]
+    con.executemany("UPDATE photo SET pos=? WHERE asset_id=?", new)
+    con.commit()
+    print(f"quality: {len(rows)} frames scored; every stack is ordered by the new score where it was measured")
 
 
 # ---------------------------------------------------------------- the page's side
@@ -450,7 +749,7 @@ class Select:
         starred = {r[0] for r in con.execute("SELECT asset_id FROM stars")}
         stacks: dict = {}
         for r in con.execute(
-                "SELECT p.asset_id, p.stack_id, p.pos, p.same_as, p.edited_any, p.pre, a.taken_at"
+                "SELECT p.asset_id, p.stack_id, p.pos, p.same_as, p.edited_any, p.pre, p.quality, a.taken_at"
                 " FROM photo p JOIN assets a ON a.id=p.asset_id WHERE " + where, params):
             s = stacks.setdefault(r["stack_id"], dict(frames=[], copies=0))
             if r["same_as"]:
@@ -469,7 +768,10 @@ class Select:
             times = [r["taken_at"] for r in frames if r["taken_at"]]
             out.append(dict(s=sid, a=show["asset_id"], n=len(frames), c=s["copies"], e=len(edited),
                             star=stars[0] if stars else None, stars=len(stars),
-                            t=min(times) if times else "", q=round(max(r["pre"] for r in frames), 2)))
+                            t=min(times) if times else "",
+                            # the new score where the stack has been measured, else the old measure
+                            q=max((r["quality"] for r in frames if r["quality"] is not None), default=None),
+                            p=round(max(r["pre"] for r in frames), 2)))
         crops = self.crops_for(con, [t["a"] for t in out])
         for t in out:
             t["crop"] = crops.get(t["a"], "")
@@ -480,7 +782,7 @@ class Select:
     def frames(self, con, stack: int):
         starred = {r[0] for r in con.execute("SELECT asset_id FROM stars")}
         rows = con.execute(
-            "SELECT p.asset_id, p.pos, p.same_as, p.edited_any, p.pre, a.taken_at FROM photo p"
+            "SELECT p.asset_id, p.pos, p.same_as, p.edited_any, p.pre, p.quality, a.taken_at FROM photo p"
             " JOIN assets a ON a.id=p.asset_id WHERE p.stack_id=? ORDER BY p.pos", (stack,)).fetchall()
         copies = defaultdict(list)
         for r in rows:
@@ -489,6 +791,7 @@ class Select:
         crops = self.crops_for(con, [r["asset_id"] for r in rows])
         return [dict(a=r["asset_id"], name=r["asset_id"].rsplit("/", 1)[-1], t=(r["taken_at"] or "")[:19],
                      e=bool(r["edited_any"]), star=r["asset_id"] in starred, copies=copies.get(r["asset_id"], []),
+                     q=r["quality"],
                      crop=crops.get(r["asset_id"], "")) for r in rows if not r["same_as"]]
 
     def star_state(self, con):

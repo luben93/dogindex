@@ -24,6 +24,7 @@ Stages (each is resumable and can be re-run):
   serve    review page: browse, rename, merge and split the dog groups
   xmp      optional: write the dog names as keywords into .xmp files next to the photos
   stack    for choosing photos: fold copies and bursts into stacks
+  quality  for choosing photos: measure face focus, light and background, score the frames
 """
 from __future__ import annotations
 
@@ -1678,6 +1679,14 @@ def cmd_stack(args):
     dogselect.cmd_stack(args, db_open, dogweb.edited_name, RAW_EXT)
 
 
+def cmd_quality(args):
+    import dogselect
+
+    if not args.folder:
+        sys.exit("quality: pass --folder: the folder that holds the photos")
+    dogselect.cmd_quality(args, db_open, Folder(args.folder).load, prepare, HERE / "models")
+
+
 def cmd_serve(args):
     import dogweb
 
@@ -1710,7 +1719,7 @@ def cmd_serve(args):
 
 def main():
     p = argparse.ArgumentParser(description=__doc__, formatter_class=argparse.RawDescriptionHelpFormatter)
-    p.add_argument("stage", choices=["scan", "analyze", "faces", "dates", "cluster", "report", "serve", "ref", "xmp", "stack", "all"])
+    p.add_argument("stage", choices=["scan", "analyze", "faces", "dates", "cluster", "report", "serve", "ref", "xmp", "stack", "quality", "all"])
     p.add_argument("photos", nargs="*", help="ref: reference photos of one dog")
     p.add_argument("--name", help="ref: the dog these photos show")
     p.add_argument("--work", type=Path, default=HERE / "work", help="index + crops + report")
