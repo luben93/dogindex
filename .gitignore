@@ -7,7 +7,7 @@ mnt/
 sample/
 datasets/
 # downloaded model weights
-models/
+models
 *.pt
 *.onnx
 *.safetensors

@@ -23,6 +23,7 @@ Stages (each is resumable and can be re-run):
   report   write an HTML gallery + CSV, best photos first per dog
   serve    review page: browse, rename, merge and split the dog groups
   xmp      optional: write the dog names as keywords into .xmp files next to the photos
+  stack    for choosing photos: fold copies and bursts into stacks
 """
 from __future__ import annotations
 
@@ -1623,6 +1624,13 @@ def cmd_xmp(args):
     print(f"xmp: {done} sidecars written, {gone} removed" + (f", {failed} failed" if failed else ""))
 
 
+def cmd_stack(args):
+    import dogselect
+    import dogweb
+
+    dogselect.cmd_stack(args, db_open, dogweb.edited_name)
+
+
 def cmd_serve(args):
     import dogweb
 
@@ -1655,7 +1663,7 @@ def cmd_serve(args):
 
 def main():
     p = argparse.ArgumentParser(description=__doc__, formatter_class=argparse.RawDescriptionHelpFormatter)
-    p.add_argument("stage", choices=["scan", "analyze", "faces", "dates", "cluster", "report", "serve", "ref", "xmp", "all"])
+    p.add_argument("stage", choices=["scan", "analyze", "faces", "dates", "cluster", "report", "serve", "ref", "xmp", "stack", "all"])
     p.add_argument("photos", nargs="*", help="ref: reference photos of one dog")
     p.add_argument("--name", help="ref: the dog these photos show")
     p.add_argument("--work", type=Path, default=HERE / "work", help="index + crops + report")
@@ -1666,6 +1674,15 @@ def main():
     p.add_argument("--xmp-naming", choices=["stem", "ext"], default="stem",
                    help="xmp: 'stem' writes photo.xmp (Lightroom; Immich reads it too); "
                         "'ext' writes photo.jpg.xmp (darktable, digiKam, Immich)")
+    p.add_argument("--burst-gap", type=float, default=3.0, help="stack: seconds between frames of one burst")
+    p.add_argument("--burst-sim", type=float, default=0.6, help="stack: likeness needed inside a burst")
+    p.add_argument("--near-gap", type=float, default=10.0, help="stack: a short pause, still the same moment")
+    p.add_argument("--near-sim", type=float, default=0.8, help="stack: likeness needed across a short pause")
+    p.add_argument("--pose-gap", type=float, default=120.0,
+                   help="stack: a later frame within this many seconds joins if it is the same pose")
+    p.add_argument("--pose-sim", type=float, default=0.9, help="stack: likeness that counts as the same pose")
+    p.add_argument("--same-shot-sim", type=float, default=0.9,
+                   help="stack: likeness needed to call two files the same shot (with matching time)")
     p.add_argument("--name-match", help="analyze only files whose path matches this regex, "
                    "e.g. '\\.(jpe?g|png|psd)$'")
     p.add_argument("--match", help="scan only folders whose path matches this regex, e.g. '(^|/)202\\d'")
