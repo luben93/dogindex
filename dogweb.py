@@ -49,9 +49,13 @@ h3{font-size:14px;margin:18px 0 8px;color:#c9d3df;border-top:1px solid #2d3644;p
 .t .st{position:absolute;top:5px;right:5px;background:#000a;border:0;color:#fff;font-size:20px;line-height:1;padding:4px 8px}.t.on .st{color:#f5c542}
 #stk{position:fixed;inset:0;background:#000d;z-index:6;overflow:auto;padding:24px}.pn{background:#1d2128;border-radius:8px;padding:16px}
 .g.f{grid-template-columns:repeat(auto-fill,minmax(300px,1fr))}.g.f .c img{height:330px}label{color:#9aa8b8}
+@keyframes spin{to{transform:rotate(360deg)}}
+#spin{flex:0 0 auto;width:16px;height:16px;border:2px solid #3a4352;border-top-color:#8ab4ff;border-radius:50%;animation:spin .8s linear infinite}#spin[hidden]{display:none}
+#main:empty::after{content:'Loading the dogs…';display:block;margin:80px auto;width:max-content;color:#9aa8b8;padding-left:30px;background:radial-gradient(circle at 9px 50%,#8ab4ff 3px,transparent 4px) no-repeat;animation:pulse 1s ease-in-out infinite alternate}
+@keyframes pulse{from{opacity:.4}to{opacity:1}}
 </style>
 <header><a onclick="go('')">Dog index</a><span id=stat></span>
-<span id=msg style="flex:0 1 auto"></span>
+<span id=spin hidden title="Working…"></span><span id=msg style="flex:0 1 auto"></span>
 <span id=modes style="flex:0 0 auto;display:flex;gap:4px"><button data-m=dogs onclick="location.hash=''" title="All dogs: browse, name, merge and tidy the groups">Overview</button>
 <button data-m=decide onclick="location.hash='decide'" title="One screen of photos at a time: say which dog it is, or skip">Decide</button>
 <button data-m=select onclick="location.hash='select'" title="Choose photos: look-alike frames are folded into stacks, star the ones to keep and download them">Select</button></span>
@@ -78,8 +82,13 @@ h3{font-size:14px;margin:18px 0 8px;color:#c9d3df;border-top:1px solid #2d3644;p
 <script>
 const $=s=>document.querySelector(s), esc=s=>String(s).replace(/[&<>"]/g,c=>({'&':'&amp;','<':'&lt;','>':'&gt;','"':'&quot;'}[c]));
 let cur='', crops=[], sel=new Set(), last=-1, tile=null, more=null;
+// a spinner in the header whenever the server takes more than a moment to answer
+let busy=0,spinT=null;
+const spin=d=>{busy+=d;clearTimeout(spinT);if(busy>0)spinT=setTimeout(()=>{$('#spin').hidden=false},250);else $('#spin').hidden=true};
 const api=(p,body)=>{if(body&&p!='/api/recluster')say('Saving…');
+  const quiet=p=='/api/version';if(!quiet)spin(1);
   return fetch(p,body?{method:'POST',headers:{'Content-Type':'application/json'},body:JSON.stringify(body)}:{}).then(async r=>{if(!r.ok)throw new Error(await r.text());return r.json()})
+    .finally(()=>{if(!quiet)spin(-1)})
     .catch(e=>{if(body)say('NOT saved: '+(e instanceof TypeError?'the page server did not answer':e.message)+'. Your selection is kept - press the button again.');throw e})};
 const say=t=>{$('#msg').textContent=t};
 // The path of a photo the way this computer wants it: smb:// links do nothing on Windows
@@ -126,7 +135,31 @@ async function render(){
     let at=0;const next=()=>{const h=groups.slice(at,at+300).map((g,k)=>card(g,at+k)).join('');at+=300;return h};
     $('#main').innerHTML='<div class=j id=grid>'+next()+'</div>';more=at>=groups.length?null:()=>{$('#grid').insertAdjacentHTML('beforeend',next());if(at>=groups.length)more=null};fillMore();
     return}
-  crops=await api('/api/group?label='+encodeURIComponent(cur));
+  // A big group comes in two steps: the first screenful at once, then the whole group.
+  // Sorted by day the first photos are not the first ones shown, so that view waits for all.
+  const label=cur,h0=location.hash,url='/api/group?label='+encodeURIComponent(label);
+  if(localStorage.dogByDay=='1')return drawGroup(await api(url));
+  const part=await api(url+'&first=400');
+  if(location.hash!=h0)return;
+  if(part.total<=part.crops.length)return drawGroup(part.crops);
+  drawGroup(part.crops,part.total);
+  const full=await api(url);
+  if(location.hash!=h0)return;
+  if(sel.size)return growGroup(full);
+  const y=scrollY;drawGroup(full);
+  while(more&&document.documentElement.scrollHeight<y+innerHeight+600)more();
+  scrollTo(0,y);
+}
+let groupMore=()=>{};
+// the whole group arrived while photos were selected: keep the page, add the rest below
+function growGroup(full){
+  const kind=localStorage.dogKind||'all',isJpg=c=>/\.jpe?g$/i.test(c.name);let l=full;
+  if(kind=='jpg')l=l.filter(isJpg);if(kind=='raw')l=l.filter(c=>!isJpg(c));if(kind=='edited')l=l.filter(c=>c.edited);
+  if(localStorage.dogOnlyCheck=='1'&&l.some(c=>c.suspect))l=l.filter(c=>c.suspect);
+  crops=l;const c=$('#cnt');if(c)c.textContent=l.length;const n=$('#grpnote');if(n)n.remove();
+  groupMore();fillMore()}
+function drawGroup(all,loading){
+  crops=all;groupMore=()=>{};
   const total=crops.length,kind=localStorage.dogKind||'all',isJpg=c=>/\.jpe?g$/i.test(c.name);
   if(kind=='jpg')crops=crops.filter(isJpg);if(kind=='raw')crops=crops.filter(c=>!isJpg(c));if(kind=='edited')crops=crops.filter(c=>c.edited);
   const nCheck=crops.filter(c=>c.suspect).length,onlyCheck=localStorage.dogOnlyCheck=='1'&&nCheck>0;
@@ -141,8 +174,9 @@ async function render(){
     const next=()=>{let h='',n=0;while(at<days.length&&n<STEP){h+=block(days[at]);n+=days[at].n;at++}return h};
     body='<div id=grid>'+next()+'</div>';more=()=>{$('#grid').insertAdjacentHTML('beforeend',next());if(at>=days.length)more=null}}
   else{const next=()=>{const h=crops.slice(at,at+STEP).map((c,k)=>tile(c,at+k)).join('');at+=STEP;return h};
-    body='<div class=g id=grid>'+next()+'</div>';more=()=>{$('#grid').insertAdjacentHTML('beforeend',next());if(at>=crops.length)more=null}}
-  $('#main').innerHTML=`<h1>${esc(cur)}</h1><p class=sub><span id=cnt>${crops.length}</span>${kind=='all'?'':` of ${total}`} photos${kind=='jpg'?' (JPG only)':kind=='raw'?' (RAW only)':kind=='edited'?' (edited JPG only)':''}, ${byDay?'one row per day (photos without a date yet are listed by folder)':'best first'}. Hover a photo to see the whole picture. Click photos to select them (shift-click for a range), then move them to split the group.</p>
+    const step=()=>{$('#grid').insertAdjacentHTML('beforeend',next());if(at>=crops.length)more=null};
+    body='<div class=g id=grid>'+next()+'</div>';more=step;groupMore=()=>{if(!more&&at<crops.length)more=step}}
+  $('#main').innerHTML=`<h1>${esc(cur)}${loading?` <span id=grpnote class=sub style="font-size:14px;font-weight:400">· the first ${crops.length} of ${loading} photos, loading the rest…</span>`:''}</h1><p class=sub><span id=cnt>${crops.length}</span>${kind=='all'?'':` of ${total}`} photos${kind=='jpg'?' (JPG only)':kind=='raw'?' (RAW only)':kind=='edited'?' (edited JPG only)':''}, ${byDay?'one row per day (photos without a date yet are listed by folder)':'best first'}. Hover a photo to see the whole picture. Click photos to select them (shift-click for a range), then move them to split the group.</p>
   ${crops.length<total?`<div class=row style="background:#3a2f12;border:1px solid #e8b04a;border-radius:6px;padding:8px 12px"><b class=w>Filter on:</b> showing ${crops.length} of ${total} photos (${[kind=='jpg'?'JPG only':kind=='raw'?'RAW only':kind=='edited'?'edited JPG only':'',onlyCheck?'only the ones to check':''].filter(Boolean).join(', ')}). <button class=p onclick="localStorage.dogKind='all';localStorage.dogOnlyCheck='0';render()">Show all ${total} photos</button></div>`:''}
   <div class=row><input id=newname list=names placeholder="new name for the whole group" value="${cur.startsWith('Unknown dog')||cur=='Unsorted'||cur=='Not a clean photo'?'':esc(cur)}">
   <button class=p onclick="renameGroup()">Rename / merge whole group</button><span class=sub style="margin:0">Typing an existing name merges this group into it.</span>
@@ -326,12 +360,50 @@ def serve(args, db_open, recluster, hidden: str, render=None, raw_ext=frozenset(
     import dogselect
     first = db_open(work)
     dogselect.prepare_db(first)
+    # Every dog row carries its embedding (a few KB), so a question about labels and
+    # scores alone read the whole file. This index answers those from a few MB.
+    # It also carries "why", so that listing one group never touches the large rows.
+    first.execute("DROP INDEX IF EXISTS dogs_label_score")  # an earlier, narrower version
+    first.execute("CREATE INDEX IF NOT EXISTS dogs_by_label ON dogs(label, score, suspect, asset_id, idx, why)")
+    first.commit()
     first.close()
+
+    # Answers that take seconds on a slow machine are kept until the index changes.
+    # One connection stays open only to notice that: SQLite changes its data_version
+    # whenever any other connection (this page, a re-learn, an analysis run) commits.
+    import sqlite3 as _sqlite3
+    watcher = _sqlite3.connect(work / "index.db", timeout=60, check_same_thread=False)
+    watcher_lock = threading.Lock()
+    seen = {"v": None, "gen": 0}
+
+    def data_stamp():
+        with watcher_lock:
+            v = watcher.execute("PRAGMA data_version").fetchone()[0]
+            if v != seen["v"]:
+                seen.update(v=v, gen=seen["gen"] + 1)
+            return seen["gen"]
+    kept: dict[str, tuple] = {}
+    kept_lock = threading.Lock()
+
+    def remembered(key, make):
+        stamp_now = data_stamp()
+        with kept_lock:
+            hit = kept.get(key)
+            if hit and hit[0] == stamp_now:
+                return hit[1]
+        value = make()
+        with kept_lock:
+            kept[key] = (stamp_now, value)
+        return value
 
     def db():
         import sqlite3
         con = sqlite3.connect(work / "index.db", timeout=60)
         con.row_factory = sqlite3.Row
+        # Read the file through memory mapping: shared by every request and kept by the
+        # system between them, so looking up thousands of photos stays fast on a small CPU.
+        con.execute("PRAGMA mmap_size=2147483648")
+        con.execute("PRAGMA cache_size=-16384")
         return con
     version = [""]
     relock = threading.Lock()
@@ -368,27 +440,130 @@ def serve(args, db_open, recluster, hidden: str, render=None, raw_ext=frozenset(
     import time as _time
 
     import numpy as np
-    known = {"at": 0.0, "names": [], "centres": None}
+    known = {"at": 0.0, "stamp": None, "names": [], "centres": None}
     known_lock = threading.Lock()
 
     def known_dogs(con):
-        """The average look of each named dog, from its 200 best photos. Rebuilt every two
-        minutes, so that a name given a moment ago is offered as an answer too."""
+        """The average look of each named dog, from its 200 best photos. Rebuilt when the
+        index changed (at most every two minutes), so that a name given a moment ago is
+        offered as an answer too."""
         with known_lock:
-            if _time.time() - known["at"] > 120:
+            stamp_now = data_stamp()
+            if known["stamp"] != stamp_now and (known["stamp"] is None or _time.time() - known["at"] > 120):
+                # first pick the rows from the small index, then read only their embeddings
+                pick = [r[0] for r in con.execute(
+                    "SELECT rid FROM (SELECT rowid AS rid, row_number() OVER"
+                    " (PARTITION BY label ORDER BY score DESC) rn FROM dogs WHERE score IS NOT NULL"
+                    " AND label NOT LIKE 'Unknown dog %' AND label NOT LIKE '%(other dog?)'"
+                    " AND label NOT IN (?, ?, ?)) WHERE rn <= 200", (hidden, *special))]
                 by: dict[str, list] = {}
-                for label, emb in con.execute(
-                        "SELECT label, emb FROM (SELECT label, emb, row_number() OVER"
-                        " (PARTITION BY label ORDER BY score DESC) rn FROM dogs WHERE score IS NOT NULL"
-                        " AND label NOT LIKE 'Unknown dog %' AND label NOT LIKE '%(other dog?)'"
-                        " AND label NOT IN (?, ?, ?)) WHERE rn <= 200", (hidden, *special)):
-                    by.setdefault(label, []).append(np.frombuffer(emb, np.float32))
+                for k in range(0, len(pick), 900):
+                    part = pick[k:k + 900]
+                    for label, emb in con.execute(
+                            f"SELECT label, emb FROM dogs WHERE rowid IN ({','.join('?' * len(part))})", part):
+                        by.setdefault(label, []).append(np.frombuffer(emb, np.float32))
                 names = [n for n in by if len(by[n]) >= 5]
                 C = np.stack([np.mean(by[n], 0) for n in names]) if names else None
                 if C is not None:
                     C /= np.linalg.norm(C, axis=1, keepdims=True) + 1e-9
-                known.update(at=_time.time(), names=names, centres=C)
+                known.update(at=_time.time(), stamp=stamp_now, names=names, centres=C)
             return known["names"], known["centres"]
+
+    def list_groups(con):
+        """Every group with its size, its best photo as cover and how many photos look wrong.
+        Counted by the database from the small label index: no embedding is read."""
+        groups: dict[str, dict] = {}
+        # with a single max(), SQLite takes asset_id and idx from the row of the best score
+        for r in con.execute(
+                "SELECT label, count(*) AS n, sum(coalesce(suspect, 0)) AS s, asset_id, idx, max(score)"
+                " FROM dogs WHERE score IS NOT NULL AND label != ? GROUP BY label", (hidden,)):
+            groups[r["label"]] = dict(
+                label=r["label"], count=r["n"], suspects=r["s"],
+                cover=crop_url(r["asset_id"], r["idx"]),
+                named=not (r["label"] in special or r["label"].startswith("Unknown dog ")))
+        for r in con.execute("SELECT label, name, share FROM suggest WHERE share > 0"):
+            if r["label"] in groups and r["name"] in groups:
+                groups[r["label"]].update(like=r["name"], share=round(r["share"] * 100))
+        # unnamed groups that resemble the same named dog sit next to each other
+        return sorted(groups.values(), key=lambda g: (
+            special.index(g["label"]) if g["label"] in special else -1,
+            not g["named"], g.get("like", "~"),
+            -g["suspects"] if g["named"] else 0,
+            -g["count"], g["label"]))
+
+    def group_rows(con, label: str, limit: int = -1) -> list[dict]:
+        """The photos of one group, the ones that look wrong first; all of them, or the
+        first few. The order is found from the small label index, and only the photos
+        returned are looked up further."""
+        rows = con.execute(
+            "SELECT d.asset_id, d.idx, d.score, d.suspect, d.why, a.source, a.taken_at, a.edited,"
+            " (m.label IS NOT NULL AND coalesce(m.ignored, 0) = 0) AS manual"
+            " FROM (SELECT asset_id, idx, score, suspect, why FROM dogs"
+            "       WHERE label=? AND score IS NOT NULL"
+            "       ORDER BY coalesce(suspect, 0) DESC, why, score DESC LIMIT ?) d"
+            " JOIN assets a ON a.id=d.asset_id"
+            " LEFT JOIN manual m ON m.asset_id=d.asset_id AND m.idx=d.idx"
+            " ORDER BY coalesce(d.suspect, 0) DESC, d.why, d.score DESC",
+            (label, limit)).fetchall()
+        return [dict(
+            asset=r["asset_id"], idx=r["idx"], score=r["score"],
+            suspect=bool(r["suspect"]), why=r["why"] or "", manual=bool(r["manual"]),
+            taken=(r["taken_at"] or "")[:10], ts=r["taken_at"] or "",
+            day=(r["taken_at"] or "")[:10] or r["asset_id"].rpartition("/")[0] or "(top folder)",
+            link=link(r),
+            name=r["asset_id"].rsplit("/", 1)[-1],
+            edited=bool(r["edited"]) if r["edited"] is not None
+            else edited_name(r["asset_id"].rsplit("/", 1)[-1]),
+            smb=(smb_base.rstrip("/") + "/" + urllib.parse.quote(r["asset_id"])
+                 if smb_base and r["source"] != "ref" else ""),
+            crop=crop_url(r["asset_id"], r["idx"])) for r in rows]
+
+    # The answers for the two groups opened last, as ready JSON, until the index changes.
+    # A big group is asked for twice: first one screenful, which is looked up on its own,
+    # then whole, which is put together in the background meanwhile.
+    group_kept: list[tuple] = []
+    group_busy: dict[tuple, threading.Event] = {}
+
+    def group_whole(label: str, stamp_now) -> tuple:
+        key = (label, stamp_now)
+        with kept_lock:
+            hit = next((g for g in group_kept if g[0] == key), None)
+            busy = group_busy.get(key) if hit is None else None
+            mine = hit is None and busy is None
+            if mine:
+                busy = group_busy[key] = threading.Event()
+        if hit is not None:
+            return hit
+        if not mine:
+            busy.wait()
+            return group_whole(label, stamp_now)
+        try:
+            con = db()
+            try:
+                rows = group_rows(con, label)
+            finally:
+                con.close()
+            hit = (key, json.dumps(rows).encode(), len(rows))
+            with kept_lock:
+                group_kept[:] = [g for g in group_kept if g[0][0] != label][-1:] + [hit]
+            return hit
+        finally:
+            with kept_lock:
+                group_busy.pop(key, None)
+            busy.set()
+
+    def group_answer(con, label: str, first: int | None) -> bytes:
+        stamp_now = data_stamp()
+        if first is None:
+            return group_whole(label, stamp_now)[1]
+        with kept_lock:
+            hit = next((g for g in group_kept if g[0] == (label, stamp_now)), None)
+        total = hit[2] if hit else con.execute(
+            "SELECT count(*) FROM dogs WHERE label=? AND score IS NOT NULL", (label,)).fetchone()[0]
+        rows = group_rows(con, label, first)
+        if hit is None and total > len(rows):
+            threading.Thread(target=group_whole, args=(label, stamp_now), daemon=True).start()
+        return json.dumps({"total": total, "crops": rows}).encode()
 
     chooser = dogselect.Select(work, folder, crop_url, render, raw_ext, hidden)
 
@@ -498,26 +673,7 @@ def serve(args, db_open, recluster, hidden: str, render=None, raw_ext=frozenset(
                 if got:
                     return self.send(*got)
                 if u.path == "/api/groups":
-                    groups: dict[str, dict] = {}
-                    for r in con.execute(
-                        "SELECT asset_id, idx, label, suspect FROM dogs"
-                        " WHERE score IS NOT NULL AND label != ? ORDER BY score DESC", (hidden,)):
-                        g = groups.setdefault(r["label"], dict(
-                            label=r["label"], count=0, suspects=0,
-                            cover=crop_url(r["asset_id"], r["idx"]),
-                            named=not (r["label"] in special or r["label"].startswith("Unknown dog "))))
-                        g["count"] += 1
-                        g["suspects"] += r["suspect"] or 0
-                    for r in con.execute("SELECT label, name, share FROM suggest WHERE share > 0"):
-                        if r["label"] in groups and r["name"] in groups:
-                            groups[r["label"]].update(like=r["name"], share=round(r["share"] * 100))
-                    # unnamed groups that resemble the same named dog sit next to each other
-                    out = sorted(groups.values(), key=lambda g: (
-                        special.index(g["label"]) if g["label"] in special else -1,
-                        not g["named"], g.get("like", "~"),
-                        -g["suspects"] if g["named"] else 0,
-                        -g["count"], g["label"]))
-                    return self.send(200, out)
+                    return self.send(200, remembered("groups", lambda: list_groups(con)))
                 if u.path == "/api/history":
                     h = con.execute("SELECT id, at, what FROM history ORDER BY id DESC LIMIT 1").fetchone()
                     snap = con.execute("SELECT at, note FROM snapshots ORDER BY id DESC LIMIT 1").fetchone()
@@ -558,26 +714,9 @@ def serve(args, db_open, recluster, hidden: str, render=None, raw_ext=frozenset(
                 if u.path == "/api/version":
                     return self.send(200, {"v": version[0]})
                 if u.path == "/api/group":
-                    rows = con.execute(
-                        "SELECT d.asset_id, d.idx, d.score, d.suspect, d.why, a.source, a.taken_at, a.edited,"
-                        " (m.label IS NOT NULL AND coalesce(m.ignored, 0) = 0) AS manual FROM dogs d"
-                        " JOIN assets a ON a.id=d.asset_id"
-                        " LEFT JOIN manual m ON m.asset_id=d.asset_id AND m.idx=d.idx"
-                        " WHERE d.label=? AND d.score IS NOT NULL"
-                        " ORDER BY coalesce(d.suspect, 0) DESC, d.why, d.score DESC",
-                        (q.get("label", [""])[0],)).fetchall()
-                    return self.send(200, [dict(
-                        asset=r["asset_id"], idx=r["idx"], score=r["score"],
-                        suspect=bool(r["suspect"]), why=r["why"] or "", manual=bool(r["manual"]),
-                        taken=(r["taken_at"] or "")[:10], ts=r["taken_at"] or "",
-                        day=(r["taken_at"] or "")[:10] or r["asset_id"].rpartition("/")[0] or "(top folder)",
-                        link=link(r),
-                        name=r["asset_id"].rsplit("/", 1)[-1],
-                        edited=bool(r["edited"]) if r["edited"] is not None
-                        else edited_name(r["asset_id"].rsplit("/", 1)[-1]),
-                        smb=(smb_base.rstrip("/") + "/" + urllib.parse.quote(r["asset_id"])
-                             if smb_base and r["source"] != "ref" else ""),
-                        crop=crop_url(r["asset_id"], r["idx"])) for r in rows])
+                    first = q.get("first", [""])[0]
+                    return self.send(200, group_answer(con, q.get("label", [""])[0],
+                                                       min(int(first), 1000) if first.isdigit() else None))
             finally:
                 con.close()
             self.send(404, "not found", "text/plain")
@@ -764,6 +903,18 @@ def serve(args, db_open, recluster, hidden: str, render=None, raw_ext=frozenset(
                 srv.server_close()
                 os.execv(sys.executable, [sys.executable] + sys.argv)
     threading.Thread(target=watch, daemon=True).start()
+
+    def warm():
+        """Work out the slow answers once at start, so the first visit does not wait."""
+        con = db()
+        try:
+            remembered("groups", lambda: list_groups(con))
+            known_dogs(con)
+        except Exception as e:  # a busy or half-written index: the first visit does it
+            print(f"serve: warm-up skipped ({e})", flush=True)
+        finally:
+            con.close()
+    threading.Thread(target=warm, daemon=True).start()
     ThreadingHTTPServer.allow_reuse_address = True
     srv = ThreadingHTTPServer((args.host, args.port), H)
     print(f"serve: http://{args.host}:{args.port}/  (Ctrl-C to stop)", flush=True)
