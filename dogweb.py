@@ -326,7 +326,14 @@ async function notDog(group,label,expect){try{await api('/api/notdog',{group,lab
 async function renameGroup(){
   const label=$('#newname').value.trim();if(!label||label==cur)return say('Type a different name');
   const r=await api('/api/assign',{crops:crops.filter(Boolean).map(c=>[c.asset,c.idx]),label});say(`${r.changed} photos now ${label}`);go(label)}
-$('#relearn').onclick=async()=>{say('Re-learning…');try{const r=await api('/api/recluster',{});say(r.summary);sessionStorage.removeItem('dogSkip')}catch(e){say('Failed: '+e.message)}
+// while a re-learn runs, show how far it is (also after reloading the page)
+let relearnTimer=0;
+function watchRelearn(){clearInterval(relearnTimer);relearnTimer=setInterval(async()=>{
+  try{const p=await (await fetch('/api/relearn')).json();
+    if(p.pct==null){clearInterval(relearnTimer);return}
+    say(`Re-learning… ${p.pct}%`+(p.step?` (${p.step})`:''))}catch(e){}},2000)}
+fetch('/api/relearn').then(r=>r.json()).then(p=>{if(p.pct!=null){say(`Re-learning… ${p.pct}%`);watchRelearn()}}).catch(()=>{});
+$('#relearn').onclick=async()=>{say('Re-learning…');watchRelearn();try{const r=await api('/api/recluster',{});say(r.summary);sessionStorage.removeItem('dogSkip')}catch(e){say('Failed: '+e.message)}clearInterval(relearnTimer);
   // "Unknown dog N" numbers are reassigned by a regroup: do not stay on a page whose number now means another dog
   if(cur.startsWith('Unknown dog'))go('');else render()};
 render();
@@ -713,6 +720,8 @@ def serve(args, db_open, recluster, hidden: str, render=None, raw_ext=frozenset(
                                     crop=crop_url(r["asset_id"], r["idx"])) for r in pick]))
                 if u.path == "/api/version":
                     return self.send(200, {"v": version[0]})
+                if u.path == "/api/relearn":
+                    return self.send(200, getattr(recluster, "progress", {"pct": None}))
                 if u.path == "/api/group":
                     first = q.get("first", [""])[0]
                     return self.send(200, group_answer(con, q.get("label", [""])[0],
@@ -862,6 +871,11 @@ def serve(args, db_open, recluster, hidden: str, render=None, raw_ext=frozenset(
                         label = hidden if body.get("hide") else str(body.get("label", "")).strip()
                         if not label or label in special or label.startswith("Unknown dog "):
                             return self.send(400, "that name is reserved", "text/plain")
+                        # "chip" names the dog already called "Chip": keep its spelling
+                        same = con.execute("SELECT label FROM dogs WHERE label=? COLLATE NOCASE"
+                                           " GROUP BY label ORDER BY count(*) DESC LIMIT 1", (label,)).fetchone()
+                        if same:
+                            label = same[0]
                         con.executemany(
                             "INSERT INTO manual(asset_id, idx, label) VALUES(?,?,?)"
                             " ON CONFLICT(asset_id, idx) DO UPDATE SET label=excluded.label, ignored=0, confirmed=0",

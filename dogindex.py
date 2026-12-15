@@ -549,11 +549,25 @@ def cmd_cluster(args):
     from sklearn.model_selection import StratifiedKFold
 
     import time
+    from concurrent.futures import ThreadPoolExecutor
+    from threadpoolctl import threadpool_limits
+
     t_ = [time.time()]
+    # all cores but one: the NAS itself and the review page must stay responsive
+    workers = max(1, (os.cpu_count() or 2) - 1)
+    # share of a whole run done when a step ends, for the page's percentage
+    done_at = {"load + coat": 3, "two-coat check of named dogs": 10, "folder cross-check": 14,
+               "train + assign": 30, "hdbscan": 45, "session naming + joins": 48, "purity": 52,
+               "wrong-name check": 94, "suggestions": 99}
+
+    def progress(pct, what):
+        print(f"progress: {int(pct)} {what}", flush=True)
 
     def lap(what):  # DOG_TIMING=1 shows where a regroup spends its time
         if os.environ.get("DOG_TIMING"):
             print(f"  [{time.time() - t_[0]:6.1f}s] {what}", flush=True)
+        if what in done_at:
+            progress(done_at[what], what)
         t_[0] = time.time()
     con = db_open(args.work)
     rows = con.execute(
@@ -567,8 +581,6 @@ def cmd_cluster(args):
     warm = np.array([np.nan if r["warm"] is None else r["warm"] for r in rows], dtype=np.float64)
     todo_w = [i for i in range(n) if rows[i]["warm"] is None]
     if todo_w:
-        from concurrent.futures import ThreadPoolExecutor
-
         def cpath(i):
             a = rows[i]["asset_id"].replace("/", "_")
             return args.work / "crops" / a[:2] / f"{a}_{rows[i]['idx']}.jpg"
@@ -602,6 +614,12 @@ def cmd_cluster(args):
         m = manual.get((r["asset_id"], r["idx"]))
         if m:
             hint[i], trusted[i] = m, True
+    # One dog, one name: "chip" and "Chip" are the same dog. Every spelling of a
+    # name becomes its most used one.
+    spelling = {}
+    for nm, _ in Counter(h for h in hint if h).most_common():
+        spelling.setdefault(nm.casefold(), nm)
+    hint = [spelling.get(h.casefold(), h) if h else h for h in hint]
     # A name that covers two clearly different coats is two dogs (a folder with two
     # dogs in it, or a mis-click while merging). One dog's photos hold together even
     # across seasons and clothes; two dogs fall into two unrelated halves. The smaller
@@ -611,11 +629,18 @@ def cmd_cluster(args):
     junk = np.array([r["junk"] is not None and r["junk"] >= args.junk for r in rows]) & \
         np.array([(r["asset_id"], r["idx"]) not in manual for r in rows])
     trusted &= ~junk
-    for nm in sorted({h for h, t in zip(hint, trusted) if t and h and h != HIDDEN}):
-        idxs = np.array([i for i in range(n) if trusted[i] and hint[i] == nm])
-        if len(idxs) < 20 or nm.endswith("(other dog?)"):
-            continue  # a split-off half is not split again
-        half = KMeans(2, n_init=4, random_state=0).fit_predict(X[idxs])
+    by_hint = defaultdict(list)
+    for i in np.flatnonzero(trusted):
+        by_hint[hint[i]].append(int(i))
+    to_split = [nm for nm in sorted(h for h in by_hint if h and h != HIDDEN)
+                if len(by_hint[nm]) >= 20 and not nm.endswith("(other dog?)")]  # a split-off half is not split again
+    # one name per core; each fit on one thread so the cores do not fight
+    with threadpool_limits(1), ThreadPoolExecutor(workers) as ex:
+        halves = dict(zip(to_split, ex.map(
+            lambda nm: KMeans(2, n_init=4, random_state=0).fit_predict(X[by_hint[nm]]), to_split)))
+    for nm in to_split:
+        idxs = np.array(by_hint[nm])
+        half = halves[nm]
         a, b = X[idxs[half == 0]].mean(0), X[idxs[half == 1]].mean(0)
         alike = float(a @ b / (np.linalg.norm(a) * np.linalg.norm(b)))
         small = int(np.bincount(half, minlength=2).argmin())
@@ -637,7 +662,7 @@ def cmd_cluster(args):
     # breed stop being pulled into the name. Nothing is ever labelled with a "~" class.
     rej = defaultdict(set)
     for r in con.execute("SELECT asset_id, idx, label FROM rejected"):
-        rej[(r["asset_id"], r["idx"])].add(r["label"])
+        rej[(r["asset_id"], r["idx"])].add(spelling.get(r["label"].casefold(), r["label"]))
     neg = np.zeros(n, dtype=bool)
     for i, r in enumerate(rows):
         k = rej.get((r["asset_id"], r["idx"]))
@@ -664,15 +689,20 @@ def cmd_cluster(args):
     fold_f = {f: k % 12 for k, f in enumerate(uniq_f)}
     fold_i = np.array([fold_f.get(f, -1) for f in folder_of])
     total_ = Counter(hint_arr[train].tolist())
-    for f in range(min(12, len(uniq_f))):
+    def held_out(f):  # one dozen of the folders held out; the twelve run side by side
         te = np.flatnonzero(train & (fold_i == f))
         tr = np.flatnonzero(train & (fold_i != f))
-        if len(te) and len(set(hint_arr[tr])) >= 2:
+        if not len(te) or len(set(hint_arr[tr])) < 2:
+            return None
+        c = LinearDiscriminantAnalysis(solver="eigen", shrinkage="auto").fit(Xp[tr], hint_arr[tr])
+        centre = {nm: X[tr[hint_arr[tr] == nm]].mean(0) for nm in c.classes_}
+        return te, tr, c, c.predict_proba(Xp[te]), {nm: v / np.linalg.norm(v) for nm, v in centre.items()}
+    with threadpool_limits(1), ThreadPoolExecutor(workers) as ex:
+        held = list(ex.map(held_out, range(min(12, len(uniq_f)))))
+    for got in held:
+        if got:
+            te, tr, c, P, centre = got
             left_ = Counter(hint_arr[tr].tolist())  # what the model still knows of each dog
-            c = LinearDiscriminantAnalysis(solver="eigen", shrinkage="auto").fit(Xp[tr], hint_arr[tr])
-            P = c.predict_proba(Xp[te])
-            centre = {nm: X[tr][hint_arr[tr] == nm].mean(0) for nm in c.classes_}
-            centre = {nm: v / np.linalg.norm(v) for nm, v in centre.items()}
             for i, p in zip(te, P):
                 other = c.classes_[p.argmax()]
                 if confirmed[i] or hint[i] not in c.classes_ or other == hint[i] or p.max() < 0.9 \
@@ -721,9 +751,14 @@ def cmd_cluster(args):
             cv = StratifiedKFold(folds, shuffle=True, random_state=0)
             cls = np.unique(y)
             proba, dist = np.zeros((len(y), len(cls))), np.zeros(len(y))
-            for tr, te in cv.split(Xt, y):
+            def fold(split):
+                tr, te = split
                 c = make().fit(Xt[tr], y[tr])
-                proba[te] = c.predict_proba(Xt[te])
+                return te, c, c.predict_proba(Xt[te])
+            with threadpool_limits(1), ThreadPoolExecutor(workers) as ex:
+                fitted = list(ex.map(fold, cv.split(Xt, y)))
+            for te, c, p_te in fitted:
+                proba[te] = p_te
                 # distance to the predicted dog's centre, in the space where the
                 # spread within one dog is the unit of length
                 centre = c.transform(c.means_)[proba[te].argmax(1)]
@@ -761,9 +796,17 @@ def cmd_cluster(args):
             P = clf.predict_proba(X[cand])
             D = np.linalg.norm(
                 clf.transform(X[cand]) - clf.transform(clf.means_)[P.argmax(1)], axis=1)
-            for i, p, d in zip(cand, P, D):
+            top_c = P.argmax(1)
+            sim3 = np.zeros(len(cand))
+            for ci, c in enumerate(cls):
+                sel = np.flatnonzero(top_c == ci)
+                k = min(3, len(members[c]))
+                for s0 in range(0, len(sel), 4096):
+                    ss = sel[s0:s0 + 4096]
+                    S = X[cand[ss]] @ members[c].T
+                    sim3[ss] = np.partition(S, S.shape[1] - k, axis=1)[:, -k:].mean(1)
+            for i, p, d, sims in zip(cand, P, D, sim3):
                 c = cls[p.argmax()]
-                sims = np.sort(members[c] @ X[i])[-min(3, len(members[c])):].mean()
                 if p.max() >= args.assign_conf and d <= radius and sims >= floor[c] \
                         and not c.startswith("~") and c not in rej.get((rows[i]["asset_id"], rows[i]["idx"]), ()):
                     # the same dog cannot appear twice in one photo
@@ -786,7 +829,7 @@ def cmd_cluster(args):
         if len(R) > 80:  # denoise; density clustering degrades in 768 dimensions
             R = PCA(n_components=min(64, len(R) - 1), random_state=0).fit_transform(R)
             R /= np.linalg.norm(R, axis=1, keepdims=True) + 1e-9
-        found = HDBSCAN(min_cluster_size=mcs, min_samples=args.min_samples, copy=True).fit_predict(R)
+        found = HDBSCAN(min_cluster_size=mcs, min_samples=args.min_samples, copy=True, n_jobs=workers).fit_predict(R)
         order = [l for l, _ in Counter(found[found >= 0].tolist()).most_common()]
         for i, l in zip(rest, found):
             label[i] = f"Unknown dog {order.index(l) + 1}" if l >= 0 else "Unsorted"
@@ -993,12 +1036,17 @@ def cmd_cluster(args):
         Z = (Zp - Zp[train].mean(0)) @ (V @ np.diag(ev ** -0.5) @ V.T)
         Z /= np.linalg.norm(Z, axis=1, keepdims=True) + 1e-9
     gate, pieces, moved = {}, [], 0
+    own_by, lab_by = defaultdict(list), defaultdict(list)
+    for i in np.flatnonzero(~np.isnan(warm)):
+        if trusted[i]:
+            own_by[hint[i]].append(int(i))
+        lab_by[label[i]].append(int(i))
     for nm in sorted({l for l in label if named_(l)}):
-        own = np.array([i for i in range(n) if trusted[i] and hint[i] == nm and not np.isnan(warm[i])], dtype=int)
+        own = np.array(own_by[nm], dtype=int)
         if len(own) < 30:
             continue
         gate[nm] = float(np.percentile(warm[own], 95) + args.coat_gap / 2)
-        out = [i for i in range(n) if label[i] == nm and not np.isnan(warm[i]) and warm[i] > gate[nm]]
+        out = [i for i in lab_by[nm] if warm[i] > gate[nm]]
         auto = [i for i in out if not trusted[i]]
         for i in out:
             if trusted[i] and warm[i] > gate[nm] + args.coat_gap / 2:
@@ -1047,28 +1095,41 @@ def cmd_cluster(args):
         if names_now else np.zeros(0, dtype=int)
     asked = 0
     if len(names_now) >= 2:
-        ref_lab, ref_sess, Zr = lab_arr[ref_i], sess_of[ref_i], Z[ref_i].T
+        ref_i = ref_i[np.argsort(sess_of[ref_i], kind="stable")]  # one shoot = one run of columns
+        ref_lab, ref_sess = lab_arr[ref_i], sess_of[ref_i]
+        Zr = np.ascontiguousarray(Z[ref_i].T, dtype=np.float32)
+        Z32 = Z.astype(np.float32)
         elsewhere = {nm: Counter(ref_sess[ref_lab == nm].tolist()) for nm in names_now}
+        total_ = {nm: sum(v.values()) for nm, v in elsewhere.items()}
         todo_i = np.flatnonzero(np.isin(lab_arr, names_now) & ~confirmed)
-        for k0 in range(0, len(todo_i), 2048):
-            part = todo_i[k0:k0 + 2048]
-            S = Z[part] @ Zr
-            S[sess_of[part][:, None] == ref_sess[None, :]] = -2  # other shoots only
-            top = np.argpartition(-S, 10, axis=1)[:, :10]
-            for i, t in zip(part, top):
-                nm = label[i]
-                # the dog must be known from other shoots, or there is nothing to compare with
-                if sum(elsewhere[nm].values()) - elsewhere[nm].get(int(sess_of[i]), 0) < 30:
-                    continue
-                votes = Counter(ref_lab[t].tolist())
-                other, k = max(((o, v) for o, v in votes.items() if o != nm), key=lambda x: x[1],
-                               default=("", 0))
-                if votes.get(nm, 0) <= 2 and k >= 6:
-                    suspect[i], why[i] = True, why[i] or f"looks like {other}"
-                    asked += 1
-                elif votes.get(nm, 0) == 0:
-                    suspect[i], why[i] = True, why[i] or f"unlike the other {nm} photos"
-                    asked += 1
+        # the dog must be known from other shoots, or there is nothing to compare with
+        todo_i = np.array([i for i in todo_i if total_[label[i]] - elsewhere[label[i]].get(int(sess_of[i]), 0) >= 30],
+                          dtype=int)
+        s_lo = np.searchsorted(ref_sess, sess_of, "left")
+        s_hi = np.searchsorted(ref_sess, sess_of, "right")
+
+        def nearest(part):
+            S = Z32[part] @ Zr
+            for r_, i in enumerate(part):
+                S[r_, s_lo[i]:s_hi[i]] = -2  # other shoots only
+            return np.argpartition(S, -10, axis=1)[:, -10:]
+        parts = [todo_i[k0:k0 + 128] for k0 in range(0, len(todo_i), 128)]
+        start_, span_ = done_at["purity"], done_at["wrong-name check"] - done_at["purity"] - 2
+        with threadpool_limits(1), ThreadPoolExecutor(workers) as ex:
+            for done_, (part, top) in enumerate(zip(parts, ex.map(nearest, parts))):
+                if done_ % 50 == 0:
+                    progress(start_ + span_ * done_ / len(parts), "wrong-name check")
+                for i, t in zip(part, top):
+                    nm = label[i]
+                    votes = Counter(ref_lab[t].tolist())
+                    other, k = max(((o, v) for o, v in votes.items() if o != nm), key=lambda x: x[1],
+                                   default=("", 0))
+                    if votes.get(nm, 0) <= 2 and k >= 6:
+                        suspect[i], why[i] = True, why[i] or f"looks like {other}"
+                        asked += 1
+                    elif votes.get(nm, 0) == 0:
+                        suspect[i], why[i] = True, why[i] or f"unlike the other {nm} photos"
+                        asked += 1
     # The same dog twice in one photo: at least one of them is somebody else. Unless the
     # two boxes are nearly the same patch of the photo: the detector often draws a
     # second box around a dog's head, or one box around two dogs standing together.
@@ -1708,11 +1769,30 @@ def cmd_serve(args):
         cmd = ["nice", "-n", "10", sys.executable, str(Path(__file__).resolve()), "cluster", "--work", str(args.work)]
         if args.folder:
             cmd += ["--folder", args.folder]
-        out = subprocess.run(cmd, capture_output=True, text=True, env={**os.environ, "CUDA_VISIBLE_DEVICES": ""})
-        if out.returncode:
-            raise SystemExit(out.stderr.strip().splitlines()[-1] if out.stderr.strip() else "regroup failed")
-        lines = [l for l in out.stdout.splitlines() if l.startswith("cluster: ") and "dog crops ->" in l]
-        return lines[-1][9:] if lines else "regrouped"
+        import tempfile
+
+        cores = str(max(1, (os.cpu_count() or 2) - 1))  # all cores but one
+        env = {**os.environ, "CUDA_VISIBLE_DEVICES": "", "OMP_NUM_THREADS": cores, "OPENBLAS_NUM_THREADS": cores}
+        lines = []
+        recluster.progress.update(pct=0, step="starting")
+        try:
+            with tempfile.TemporaryFile("w+") as err:
+                p = subprocess.Popen(cmd, stdout=subprocess.PIPE, stderr=err, text=True, env=env)
+                for line in p.stdout:  # "progress: 42 purity" lines feed the page's percentage
+                    if line.startswith("progress: "):
+                        pct, _, step = line[10:].strip().partition(" ")
+                        recluster.progress.update(pct=int(pct), step=step)
+                    else:
+                        lines.append(line)
+                if p.wait():
+                    err.seek(0)
+                    tail = err.read().strip()
+                    raise SystemExit(tail.splitlines()[-1] if tail else "regroup failed")
+        finally:
+            recluster.progress.update(pct=None, step="")
+        lines = [l for l in lines if l.startswith("cluster: ") and "dog crops ->" in l]
+        return lines[-1][9:].strip() if lines else "regrouped"
+    recluster.progress = {"pct": None, "step": ""}
 
     dogweb.serve(args, db_open, recluster, HIDDEN, render, RAW_EXT)
 
