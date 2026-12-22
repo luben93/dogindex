@@ -1,0 +1,7 @@
+# nothing goes into the image unless it is listed here
+*
+!dogindex.py
+!dogweb.py
+!dogselect.py
+!dog.sh
+!LICENSE

@@ -3,6 +3,7 @@ config.env
 resume.sh
 # photos, index, crops, hints, names, logs
 work*/
+!.github/workflows/
 mnt/
 sample/
 datasets/

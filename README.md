@@ -51,6 +51,25 @@ of steps.
 The review page has no login. Keep `PAGE_HOST` at `127.0.0.1`, or set it to a LAN address
 on a network you trust. Do not expose it to the internet.
 
+## Docker (TrueNAS and other servers)
+
+`ghcr.io/luben93/dogindex` is a CPU image for x86-64 servers, built by GitHub on every
+push to `main`. `compose.yaml` starts two containers: the review page, and a scheduler
+that runs `./dog.sh nightly` once a day.
+
+1. Create the `work` and `models` folders, owned by the user in `compose.yaml` (568 is
+   the TrueNAS `apps` user). That user must also be able to read the photos. To keep an
+   existing index, use its `work` folder; the photo folder must have the same structure
+   inside.
+2. Set the paths, time zone and host name in `compose.yaml`, then `docker compose up -d`.
+   On TrueNAS, paste the file under Apps > Install via YAML instead.
+3. Run any other step by hand in the page container:
+   `docker compose exec page ./dog.sh jpg`.
+
+Run only one scheduler per index: remove an older cron job first. Settings from
+`config.env` go under `environment:`. The photos are mounted read-only; `WRITE_XMP` needs
+`read_only: false` on that mount.
+
 ## Where the photos are
 
 `PHOTOS_DIR` is any folder this computer can read. The tool does not care how it got there:

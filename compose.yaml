@@ -1,0 +1,37 @@
+# TrueNAS: Apps > Discover Apps > ... > Install via YAML, and paste this file.
+# Change the /mnt/POOL paths, TZ and PAGE_ALLOW_HOST first.
+name: dogindex
+
+x-dogindex: &dogindex
+  image: ghcr.io/luben93/dogindex:latest
+  restart: unless-stopped
+  init: true
+  # must be able to read the photos and write the work and models folders
+  user: "568:568"
+  environment: &env
+    TZ: Etc/UTC
+    # the name you open the page under, if not its IP address
+    PAGE_ALLOW_HOST: truenas.local
+  volumes:
+    # create_host_path: false = refuse to start when a path is wrong
+    - {type: bind, source: /mnt/POOL/photos, target: /photos, read_only: true, bind: {create_host_path: false}}
+    - {type: bind, source: /mnt/POOL/dogindex/work, target: /app/work, bind: {create_host_path: false}}
+    - {type: bind, source: /mnt/POOL/dogindex/models, target: /app/models, bind: {create_host_path: false}}
+
+services:
+  page:
+    <<: *dogindex
+    command: page
+    # no login: only for a network you trust
+    ports: ["8766:8766"]
+    healthcheck:
+      test: [CMD, python, -c, "import urllib.request as u; u.urlopen('http://127.0.0.1:8766/', timeout=5)"]
+      interval: 1m
+      start_period: 1m
+
+  nightly:
+    <<: *dogindex
+    command: schedule
+    environment:
+      <<: *env
+      NIGHTLY_AT: "02:00"
