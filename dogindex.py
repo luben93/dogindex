@@ -70,6 +70,7 @@ def db_open(work: Path) -> sqlite3.Connection:
           label TEXT, suspect INTEGER, score REAL,
           PRIMARY KEY(asset_id, idx));
         CREATE TABLE IF NOT EXISTS suggest(label TEXT PRIMARY KEY, name TEXT, share REAL);
+        CREATE TABLE IF NOT EXISTS learned(id INTEGER PRIMARY KEY CHECK(id=1), inputs TEXT);
         CREATE TABLE IF NOT EXISTS snapshots(id INTEGER PRIMARY KEY AUTOINCREMENT, at TEXT, note TEXT);
         CREATE TABLE IF NOT EXISTS snapshot_labels(
           snap_id INTEGER, asset_id TEXT, idx INTEGER, label TEXT, suspect INTEGER, why TEXT,
@@ -308,14 +309,19 @@ def cmd_scan(args):
 
 
 def cmd_analyze(args, src=None, kind=None):
+    con = db_open(args.work)
+    if src is None:
+        src, kind = make_source(args)
+    if not con.execute("SELECT 1 FROM assets WHERE n_dogs IS NULL AND err IS NULL AND source=? LIMIT 1",
+                       (kind,)).fetchone():
+        print("analyze: 0 photos to go", flush=True)  # before the models are loaded for nothing
+        return
+
     import cv2
     import torch
     from transformers import AutoImageProcessor, AutoModel
     from ultralytics import YOLO
 
-    con = db_open(args.work)
-    if src is None:
-        src, kind = make_source(args)
     models = HERE / "models"
     models.mkdir(exist_ok=True)
     crops_dir = args.work / "crops"
@@ -542,7 +548,43 @@ def split_by_photo(idxs, Z, asset):
     return [idxs[part == j] for j in range(k) if (part == j).any()]
 
 
+def index_inputs(con) -> str:
+    """Fingerprint of everything in the index a re-learn learns from: the dog crops, their
+    photos' dates and folders, and the edits made on the page. Not what a re-learn writes."""
+    import hashlib
+
+    h = hashlib.sha256()
+    for sql in (
+            # a crop that is analysed again gets a new rowid; face and junk are set once
+            "SELECT count(*), max(rowid), count(face), count(junk) FROM dogs",
+            "SELECT id, folder, taken_at, n_dogs FROM assets WHERE n_dogs > 0 ORDER BY id",
+            "SELECT asset_id, idx, label, coalesce(confirmed, 0) FROM manual ORDER BY asset_id, idx",
+            "SELECT asset_id, idx, label FROM rejected ORDER BY asset_id, idx, label"):
+        h.update(sql.encode())
+        for r in con.execute(sql):
+            h.update(repr(tuple(r)).encode())
+    return h.hexdigest()
+
+
+def file_inputs(work: Path) -> str:
+    """The same for the files a re-learn reads, and for the grouping code itself."""
+    import hashlib
+
+    h = hashlib.sha256()
+    for p in (work / "hints.csv", work / "names.txt", work / "born.csv", Path(__file__)):
+        h.update(hashlib.sha256(p.read_bytes()).digest() if p.exists() else b"-")
+    return h.hexdigest()
+
+
 def cmd_cluster(args):
+    con = db_open(args.work)
+    # taken before anything is read: an edit made during the run counts as new next time
+    inputs = index_inputs(con)
+    if args.if_changed:
+        was = con.execute("SELECT inputs FROM learned").fetchone()
+        if was and was["inputs"] == f"{inputs} {file_inputs(args.work)}":
+            print("cluster: no new dogs or edits since the last re-learn, nothing to do")
+            return
     from sklearn.cluster import HDBSCAN
     from sklearn.decomposition import PCA
     from sklearn.discriminant_analysis import LinearDiscriminantAnalysis
@@ -569,7 +611,6 @@ def cmd_cluster(args):
         if what in done_at:
             progress(done_at[what], what)
         t_[0] = time.time()
-    con = db_open(args.work)
     rows = con.execute(
         "SELECT d.*, a.folder, a.n_dogs, a.taken_at FROM dogs d JOIN assets a ON a.id=d.asset_id"
         " ORDER BY d.asset_id, d.idx").fetchall()
@@ -594,6 +635,7 @@ def cmd_cluster(args):
         print(f"cluster: coat colour measured for {len(todo_w)} new crops")
     lap("load + coat")
     hints = load_hints(con, args.work)
+    inputs += " " + file_inputs(args.work)  # after load_hints, which adds new folders to hints.csv
     hint = [hints.get(r["folder"] or "", "") for r in rows]
     label = [""] * n
     suspect = np.zeros(n, dtype=bool)
@@ -1253,6 +1295,7 @@ def cmd_cluster(args):
             "UPDATE dogs SET label=?, suspect=?, score=?, why=? WHERE asset_id=? AND idx=?",
             (label[i], int(suspect[i]), float(score), why[i] if suspect[i] else None,
              r["asset_id"], r["idx"]))
+    con.execute("INSERT OR REPLACE INTO learned(id, inputs) VALUES(1, ?)", (inputs,))
     con.commit()
     tally = Counter(l for l in label if l != HIDDEN)
     summary = f"{n} dog crops -> " + ", ".join(f"{k} ({v})" for k, v in tally.most_common(15))
@@ -1810,6 +1853,8 @@ def main():
     p.add_argument("--xmp-naming", choices=["stem", "ext"], default="stem",
                    help="xmp: 'stem' writes photo.xmp (Lightroom; Immich reads it too); "
                         "'ext' writes photo.jpg.xmp (darktable, digiKam, Immich)")
+    p.add_argument("--if-changed", action="store_true",
+                   help="cluster: skip when there are no new dogs or edits since the last run")
     p.add_argument("--burst-gap", type=float, default=3.0, help="stack: seconds between frames of one burst")
     p.add_argument("--burst-sim", type=float, default=0.6, help="stack: likeness needed inside a burst")
     p.add_argument("--near-gap", type=float, default=10.0, help="stack: a short pause, still the same moment")

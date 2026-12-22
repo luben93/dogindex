@@ -55,7 +55,7 @@ on a network you trust. Do not expose it to the internet.
 
 `ghcr.io/luben93/dogindex` is a CPU image for x86-64 servers, built by GitHub on every
 push to `main`. `compose.yaml` starts two containers: the review page, and a scheduler
-that runs `./dog.sh nightly` once a day.
+that runs `./dog.sh nightly` once a day. It re-learns only when there are new dogs or edits.
 
 1. Create the `work` and `models` folders, owned by the user in `compose.yaml` (568 is
    the TrueNAS `apps` user). That user must also be able to read the photos. To keep an

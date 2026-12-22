@@ -16,7 +16,8 @@
 #                      Reads the photos again: hours for a big library, can be stopped and resumed
 #   ./dog.sh xmp       dog names as keywords in .xmp files next to the photos, for other photo
 #                      programs. Shows the plan; writes only when WRITE_XMP=on in config.env
-#   ./dog.sh nightly   pick up new photos end to end: list, analyse, dates, regroup, stack (+ xmp if on)
+#   ./dog.sh nightly   pick up new photos end to end: list, analyse, dates, regroup, stack (+ xmp if on).
+#                      Regroups only when there are new dogs or edits since the last time
 #   ./dog.sh schedule  run nightly every day at NIGHTLY_AT (default 02:00); used by the Docker setup
 set -euo pipefail
 cd "$(dirname "$0")"
@@ -70,7 +71,7 @@ case "${1:-}" in
     # with the photos detached, every photo still waiting would be marked as unreadable for good
     [ -n "$(ls -A "$PHOTOS_DIR")" ] || { echo "$PHOTOS_DIR is empty: are the photos attached?" >&2; exit 1; }
     run scan && analyze && run faces && run dates --io-threads "${IO_THREADS:-12}" \
-      && run cluster && run stack && { [ "${WRITE_XMP:-off}" != on ] || xmp; } ;;
+      && run cluster --if-changed && run stack && { [ "${WRITE_XMP:-off}" != on ] || xmp; } ;;
   schedule)
     at="${NIGHTLY_AT:-02:00}"
     while :; do
@@ -80,5 +81,5 @@ case "${1:-}" in
       sleep $((next - $(date +%s)))
       ./dog.sh nightly || echo "nightly run failed; trying again tomorrow" >&2
     done ;;
-  *) sed -n '2,20p' "$0" ;;
+  *) sed -n '2,21p' "$0" ;;
 esac
